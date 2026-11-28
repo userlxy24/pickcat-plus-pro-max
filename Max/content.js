@@ -1,0 +1,5836 @@
+console.log('🚀 PICKCAT Plus Pro Max (稳定悬浮版) 已启动');
+
+// ==========================================
+// 模块 0：核心数据配置与通信
+// ==========================================
+let config = {
+    hideCat: false,
+    kitten4: false,
+    categoryList: false,
+    creationGrid: false,
+    maskEnabled: false,
+    bgUrl: '',
+    bgBase64: '',
+    cursorStyle: 'default',
+    customCursor: ''
+};
+
+function safeGetURL(path) {
+    try {
+        if (chrome.runtime && chrome.runtime.id) return chrome.runtime.getURL(path);
+    } catch (e) { return path; }
+    return path;
+}
+
+// 读取页面“显式声明”的主题，返回 'dark' | 'light' | null（没声明）
+function detectExplicitTheme() {
+    const roots = [];
+    if (document.documentElement) roots.push(document.documentElement);
+    if (document.body && document.body !== document.documentElement) roots.push(document.body);
+
+    for (let i = 0; i < roots.length; i++) {
+        const el = roots[i];
+        try {
+            if (el.classList.contains('dark')) return 'dark';
+            if (el.classList.contains('light')) return 'light';
+
+            const theme = (el.getAttribute('data-theme') || '').trim().toLowerCase();
+            if (theme === 'dark') return 'dark';
+            if (theme === 'light') return 'light';
+
+            const colorMode = (el.getAttribute('data-color-mode') || '').trim().toLowerCase();
+            if (colorMode === 'dark') return 'dark';
+            if (colorMode === 'light') return 'light';
+        } catch (e) { /* 忽略单个节点异常 */ }
+    }
+
+    // 没有 class / attribute 时，看 CSS 的 color-scheme（Tailwind v4、原生 dark: 常用）
+    if (roots[0]) {
+        try {
+            const scheme = String(getComputedStyle(roots[0]).colorScheme || '').toLowerCase();
+            if (scheme.includes('dark') && !scheme.includes('light')) return 'dark';
+            if (scheme.includes('light') && !scheme.includes('dark')) return 'light';
+        } catch (e) { /* 忽略 */ }
+    }
+
+    return null;
+}
+
+function isDarkMode() {
+    let explicit = null;
+    try { explicit = detectExplicitTheme(); } catch (e) { explicit = null; }
+
+    // ★ 网站自己声明了主题，就听网站的；不再让系统深色覆盖网站的亮色
+    if (explicit === 'dark') return true;
+    if (explicit === 'light') return false;
+
+    // 网站完全没声明主题，才跟随系统
+    try {
+        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (e) {
+        return false;
+    }
+}
+
+// ==========================================
+// 模块 1：外观（背景、遮罩、指针）
+// ==========================================
+function injectCursorStyle(cursorStyle, customBase64, lumaOn) {
+    let cursorStyleTag = document.getElementById('pickcat-cursor-style');
+    // Luma·Gran 皮肤自带鼠标球（会强制隐藏系统指针），两套指针不能叠加：
+    // 皮肤开着时让位给流光光标，关掉后自动恢复这里的自定义指针。
+    if (lumaOn) {
+        if (cursorStyleTag) cursorStyleTag.remove();
+        return;
+    }
+    if (!cursorStyle || cursorStyle === 'default') {
+        if (cursorStyleTag) cursorStyleTag.remove();
+        return;
+    }
+    if (!cursorStyleTag) {
+        cursorStyleTag = document.createElement('style');
+        cursorStyleTag.id = 'pickcat-cursor-style';
+        document.head.appendChild(cursorStyleTag);
+    }
+    // custom 但没存自定义图时，直接当默认指针处理（否则会去请求不存在的 cursors/custom.png）
+    if (cursorStyle === 'custom' && !customBase64) {
+        if (cursorStyleTag) cursorStyleTag.remove();
+        return;
+    }
+    let normal = cursorStyle === 'custom' ? customBase64 : safeGetURL(`cursors/${cursorStyle}.png`);
+    cursorStyleTag.textContent = `
+        html, body, div, span, p, h1, h2, h3, h4, h5, h6, li, ul, ol, table, tr, td, th, main, header, footer, section, article, textarea, input, a, button, [role="button"], select, option, summary, img, canvas, svg, video { cursor: url('${normal}'), auto !important; }
+        a, a *, button, button *, [role="button"], .cursor-pointer, select, option, summary, [onclick], .btn { cursor: url('${normal}'), pointer !important; }
+        input, textarea, [contenteditable="true"], p, span, .prose, .markdown-body { cursor: url('${normal}'), text !important; }
+    `;
+}
+
+// ==========================================
+// 自适应剥离站点「大背景层」
+// 站点每次改版都会换容器类名（2026-10 的新版把背景画在
+// div.flex.min-h-[var(--page-scroll-height,100dvh)]...bg-muted 上，
+// 老的 body / #root / .min-h-dvh 全都不匹配了），所以不再靠写死选择器，
+// 改成按「尺寸 + 实际计算出的背景」现场判定：占屏幕 ≥70% 宽、≥50% 高
+// 且真的画了底色/背景图的元素才打标记，CSS 只对带标记的元素透明化。
+// 标记是纯 attribute，随时可整批摘掉，不动任何 React 节点。
+// ==========================================
+const BG_STRIP_ATTR = 'data-pickcat-bg-strip';
+let bgStripActive = false;
+let bgStripObserver = null;
+let bgStripTimer = 0;
+
+function ensureBgStripStyle() {
+    let st = document.getElementById('pickcat-bg-strip-style');
+    if (!st) {
+        st = document.createElement('style');
+        st.id = 'pickcat-bg-strip-style';
+        st.textContent = `[${BG_STRIP_ATTR}="1"] { background-color: transparent !important; background-image: none !important; }`;
+        (document.head || document.documentElement).appendChild(st);
+    }
+}
+
+function contentRoot() {
+    return document.querySelector('main') ||
+        document.querySelector('#__nuxt') ||
+        document.querySelector('article') ||
+        document.body;
+}
+
+function stripBigBackgrounds() {
+    if (!bgStripActive || !document.body) return 0;
+    let hits = 0;
+    let node = contentRoot();
+    while (node && node !== document.documentElement) {
+        const parent = node.parentElement;
+        if (!parent || parent === document.documentElement) break;
+        if (parent.id === 'pickcat-settings-host' || parent.id === 'pickcat-ws-toast') {
+            node = parent;
+            continue;
+        }
+        const s = getComputedStyle(parent);
+        const bgc = s.backgroundColor;
+        const paints = (bgc && bgc !== 'rgba(0, 0, 0, 0)' && bgc !== 'transparent')
+            || (s.backgroundImage && s.backgroundImage !== 'none');
+        const bf = s.backdropFilter || s.webkitBackdropFilter;
+        const isBlur = !!(bf && bf !== 'none');
+        const isOverlay = s.position === 'fixed';
+        let alpha = 1;
+        const mA = /rgba?\(([^)]+)\)/.exec(bgc || '');
+        if (mA) {
+            const parts = mA[1].split(',');
+            if (parts.length >= 4) alpha = parseFloat(parts[3]);
+        }
+        const isDim = bgc && bgc !== 'transparent' && bgc.indexOf('rgba(') === 0 && alpha < 0.9;
+        if (paints && !isBlur && !isOverlay && !isDim) {
+            if (parent.getAttribute(BG_STRIP_ATTR) !== '1') {
+                parent.setAttribute(BG_STRIP_ATTR, '1');
+                hits++;
+            }
+        }
+        node = parent;
+    }
+    return hits;
+}
+
+function scheduleBgStrip(delay) {
+    if (bgStripTimer) clearTimeout(bgStripTimer);
+    bgStripTimer = setTimeout(() => {
+        bgStripTimer = 0;
+        try { stripBigBackgrounds(); } catch (e) { /* 布局未就绪时忽略 */ }
+    }, typeof delay === 'number' ? delay : 600);
+}
+
+function stopBgStrip() {
+    bgStripActive = false;
+    if (bgStripTimer) { clearTimeout(bgStripTimer); bgStripTimer = 0; }
+    if (bgStripObserver) {
+        try { bgStripObserver.disconnect(); } catch (e) { /* ignore */ }
+        bgStripObserver = null;
+    }
+    const marked = document.querySelectorAll('[' + BG_STRIP_ATTR + ']');
+    for (let i = 0; i < marked.length; i++) marked[i].removeAttribute(BG_STRIP_ATTR);
+    const st = document.getElementById('pickcat-bg-strip-style');
+    if (st) st.remove();
+}
+
+function startBgStrip() {
+    ensureBgStripStyle();
+    bgStripActive = true;
+    // 站点是 SPA，首屏/hydrate/换页都可能晚一步才画出背景层，多打几枪
+    [0, 400, 1200, 2600].forEach((d) => {
+        setTimeout(() => { if (bgStripActive) { try { stripBigBackgrounds(); } catch (e) { /* ignore */ } } }, d);
+    });
+    if (!bgStripObserver && document.body) {
+        bgStripObserver = new MutationObserver(() => {
+            if (bgStripActive) scheduleBgStrip(600);
+        });
+        bgStripObserver.observe(document.body, { childList: true, subtree: true });
+    }
+}
+
+function applyBackground(bgUrl, bgBase64, maskEnabled) {
+    let finalUrl = bgBase64 ? bgBase64 : bgUrl;
+    // 关键：只有真的设了自定义背景，才允许把站点的背景层扒掉。
+    // 否则（没设背景时）连 .bg-canvas 这种装饰层一起被 background-image:none 干掉，
+    // 会导致「隐藏大猫」开关怎么切都看不到猫。
+    const hasBg = !!(finalUrl && String(finalUrl).trim().length >= 5);
+
+    if (!hasBg) {
+        document.documentElement.style.removeProperty('background-image');
+        document.documentElement.style.removeProperty('background-size');
+        document.documentElement.style.removeProperty('background-position');
+        document.documentElement.style.removeProperty('background-attachment');
+        document.documentElement.style.removeProperty('background-repeat');
+    } else {
+        // 主题包支持纯 CSS 渐变（不走图床，零请求、零字节）
+        const isGradient = /^(repeating-)?(linear|radial|conic)-gradient\(/i.test(String(finalUrl).trim());
+        let finalBgImage = isGradient ? String(finalUrl).trim() : `url('${finalUrl}')`;
+        if (maskEnabled) {
+            const isDark = isDarkMode();
+            const maskColor = isDark ? 'rgba(15, 15, 15, 0.85)' : 'rgba(255, 255, 255, 0.85)';
+            finalBgImage = `linear-gradient(${maskColor}, ${maskColor}), ${isGradient ? String(finalUrl).trim() : `url('${finalUrl}')`}`;
+        }
+        document.documentElement.style.setProperty('background-image', finalBgImage, 'important');
+        document.documentElement.style.setProperty('background-size', 'cover', 'important');
+        document.documentElement.style.setProperty('background-position', 'center', 'important');
+        document.documentElement.style.setProperty('background-attachment', 'fixed', 'important');
+        document.documentElement.style.setProperty('background-repeat', 'no-repeat', 'important');
+    }
+    let style = document.getElementById('pickcat-custom-theme-style');
+    if (!style) {
+        style = document.createElement('style');
+        style.id = 'pickcat-custom-theme-style';
+        document.head.appendChild(style);
+    }
+    style.textContent = `
+        ${hasBg ? `body { background-color: transparent !important; background-image: none !important; }` : ''}
+        .pickcat-grid-layout { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 12px !important; width: 100% !important; }
+        .pickcat-category-listified { display: flex !important; flex-direction: column !important; gap: 12px !important; width: 100% !important; }
+        [data-pickcat-hidden] { display: none !important; }
+    `;
+
+    // 站点的大背景层靠「现场判定」处理，别写死类名（站点一改版就失效）
+    if (hasBg) {
+        // 已经在跑就只补一枪，别每次都重建 observer / 重排 4 个定时器
+        if (bgStripActive) scheduleBgStrip(0);
+        else startBgStrip();
+    } else {
+        stopBgStrip();
+    }
+}
+
+// 替换站点左上角 PICKCAT logo：直接换掉品牌链接里的 <img> src
+// 站点是 SPA，logo 可能随路由/主题重渲，所以也挂在 body 变更的 observer 里补一枪
+function applyLogo(logo) {
+    const sel = 'a[href="/"] img[src*="pickcat-logo"], img[src*="pickcat-logo"]';
+    const v = (logo && String(logo).trim()) ? String(logo).trim() : '';
+    document.querySelectorAll(sel).forEach((img) => {
+        if (v) {
+            if (!img.getAttribute('data-pickcat-orig-src')) img.setAttribute('data-pickcat-orig-src', img.src);
+            if (img.src !== v) img.src = v;
+            img.style.objectFit = 'contain';
+        } else if (img.hasAttribute('data-pickcat-orig-src')) {
+            img.src = img.getAttribute('data-pickcat-orig-src');
+            img.removeAttribute('data-pickcat-orig-src');
+            img.style.objectFit = '';
+        }
+    });
+}
+
+// 全站磨砂玻璃：整站背景光感 + 卡片/头部玻璃化 + 入场与悬停动效
+// 有自定义背景图时，改用透明层 + backdrop-filter 把用户背景磨砂，不遮挡原图
+function applyGlassSite(enabled, bgUrl, bgBase64) {
+    const STYLE_ID = 'pickcat-glass-site-style';
+    let style = document.getElementById(STYLE_ID);
+    if (!enabled) {
+        if (style) style.remove();
+        return;
+    }
+    const hasBg = !!(bgBase64 && String(bgBase64).trim().length >= 5) || !!(bgUrl && String(bgUrl).trim().length >= 5);
+    const isDark = isDarkMode();
+
+    if (!style) {
+        style = document.createElement('style');
+        style.id = STYLE_ID;
+        document.head.appendChild(style);
+    }
+
+    const blobsLight = `
+ radial-gradient(70% 50% at 10% 6%, rgba(96,145,255,.32), transparent 62%),
+ radial-gradient(60% 50% at 92% 10%, rgba(255,120,205,.24), transparent 62%),
+ radial-gradient(70% 60% at 50% 108%, rgba(90,238,196,.26), transparent 62%),
+ radial-gradient(50% 45% at 82% 70%, rgba(255,205,110,.20), transparent 64%),
+ linear-gradient(180deg,#f6f9ff,#edf2fb)`;
+    const blobsDark = `
+ radial-gradient(70% 50% at 10% 6%, rgba(70,120,235,.50), transparent 62%),
+ radial-gradient(60% 50% at 92% 10%, rgba(165,70,160,.42), transparent 62%),
+ radial-gradient(70% 60% at 50% 108%, rgba(0,168,160,.38), transparent 62%),
+ radial-gradient(50% 45% at 82% 70%, rgba(120,90,220,.36), transparent 64%),
+ linear-gradient(180deg,#0d1220,#090d16)`;
+
+    // 有自定义背景图时，改用透明磨砂层（backdrop-filter 磨砂原图），不铺渐变以免盖住
+    const bgLayerLight = hasBg
+        ? `background:rgba(255,255,255,.14);-webkit-backdrop-filter:blur(26px) saturate(160%);backdrop-filter:blur(26px) saturate(160%);`
+        : `background:${blobsLight};`;
+    const bgLayerDark = hasBg
+        ? `background:rgba(10,14,24,.18);-webkit-backdrop-filter:blur(26px) saturate(150%);backdrop-filter:blur(26px) saturate(150%);`
+        : `background:${blobsDark};`;
+
+    const light = `
+html::before{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;${bgLayerLight}}
+body,.bg-muted,main{background-color:transparent!important;}
+article[class*="min-w-0"]:not([class*="rounded-lg"]){margin-left:8px!important;margin-right:-12px!important;padding-right:16px!important;}
+article{background-color:rgba(255,255,255,.38)!important;-webkit-backdrop-filter:blur(18px) saturate(170%);backdrop-filter:blur(18px) saturate(170%);border:1px solid rgba(255,255,255,.65)!important;box-shadow:0 10px 30px rgba(30,45,80,.09), inset 0 1px 0 rgba(255,255,255,.8)!important;transition:transform .5s cubic-bezier(.32,.72,0,1),box-shadow .5s cubic-bezier(.32,.72,0,1);will-change:transform;}
+article:hover{transform:translateY(-5px) scale(1.006);box-shadow:0 22px 52px rgba(30,45,80,.16), inset 0 1px 0 rgba(255,255,255,.92)!important;}
+header{background-color:rgba(255,255,255,.55)!important;-webkit-backdrop-filter:blur(22px) saturate(175%);backdrop-filter:blur(22px) saturate(175%);border-bottom:1px solid rgba(255,255,255,.55)!important;}
+a[class*="aspect-square"]{background-color:rgba(255,255,255,.36)!important;-webkit-backdrop-filter:blur(16px) saturate(175%);backdrop-filter:blur(16px) saturate(175%);border:1px solid rgba(255,255,255,.6)!important;box-shadow:0 8px 22px rgba(30,45,80,.07), inset 0 1px 0 rgba(255,255,255,.78)!important;transition:transform .4s cubic-bezier(.32,.72,0,1),box-shadow .4s,background-color .3s!important;}
+a[class*="aspect-square"]:hover{transform:translateY(-3px);background-color:rgba(255,255,255,.48)!important;box-shadow:0 14px 32px rgba(30,45,80,.13), inset 0 1px 0 rgba(255,255,255,.88)!important;}
+a[class*="overflow-hidden"][class*="min-h-12"]{background-color:rgba(255,255,255,.32)!important;-webkit-backdrop-filter:blur(14px) saturate(165%);backdrop-filter:blur(14px) saturate(165%);border:1px solid rgba(255,255,255,.55)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.78)!important;transition:background-color .3s,transform .3s!important;}
+a[class*="overflow-hidden"][class*="min-h-12"]:hover{background-color:rgba(255,255,255,.46)!important;transform:translateY(-1px);}
+a[class*="posting-entry"]{background-color:rgba(250,50,45,.62)!important;background-image:linear-gradient(180deg,rgba(255,255,255,.30),rgba(255,255,255,0) 62%)!important;-webkit-backdrop-filter:blur(16px) saturate(180%);backdrop-filter:blur(16px) saturate(180%);border:1px solid rgba(255,255,255,.6)!important;box-shadow:0 10px 26px rgba(220,50,70,.24), inset 0 1px 0 rgba(255,255,255,.62)!important;transition:transform .35s cubic-bezier(.32,.72,0,1),box-shadow .35s,background-color .3s!important;}
+a[class*="posting-entry"]:hover{transform:translateY(-1px);background-color:rgba(250,50,45,.74)!important;}
+article *{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}
+@keyframes pickcat-glass-rise{from{opacity:0;transform:translateY(14px);filter:blur(10px)}to{opacity:1;transform:none;filter:none}}
+article{animation:pickcat-glass-rise .65s cubic-bezier(.32,.72,0,1) both}
+@media (prefers-reduced-motion:reduce){article,a[class*="aspect-square"]{animation:none!important;transition:none!important}}
+`;
+
+    const dark = `
+html::before{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;${bgLayerDark}}
+body,.bg-muted,main{background-color:transparent!important;}
+article[class*="min-w-0"]:not([class*="rounded-lg"]){margin-left:8px!important;margin-right:-12px!important;padding-right:16px!important;}
+article{background-color:rgba(28,36,54,.40)!important;-webkit-backdrop-filter:blur(18px) saturate(150%);backdrop-filter:blur(18px) saturate(150%);border:1px solid rgba(255,255,255,.14)!important;box-shadow:0 10px 30px rgba(0,0,0,.32), inset 0 1px 0 rgba(255,255,255,.10)!important;transition:transform .5s cubic-bezier(.32,.72,0,1),box-shadow .5s cubic-bezier(.32,.72,0,1);will-change:transform;}
+article:hover{transform:translateY(-5px) scale(1.006);box-shadow:0 22px 52px rgba(0,0,0,.46), inset 0 1px 0 rgba(255,255,255,.16)!important;}
+header{background-color:rgba(16,22,36,.55)!important;-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border-bottom:1px solid rgba(255,255,255,.10)!important;}
+a[class*="aspect-square"]{background-color:rgba(28,36,54,.38)!important;-webkit-backdrop-filter:blur(16px) saturate(150%);backdrop-filter:blur(16px) saturate(150%);border:1px solid rgba(255,255,255,.13)!important;box-shadow:0 8px 22px rgba(0,0,0,.26), inset 0 1px 0 rgba(255,255,255,.10)!important;transition:transform .4s cubic-bezier(.32,.72,0,1),box-shadow .4s,background-color .3s!important;}
+a[class*="aspect-square"]:hover{transform:translateY(-3px);background-color:rgba(255,255,255,.08)!important;box-shadow:0 14px 32px rgba(0,0,0,.36), inset 0 1px 0 rgba(255,255,255,.16)!important;}
+a[class*="overflow-hidden"][class*="min-h-12"]{background-color:rgba(28,36,54,.34)!important;-webkit-backdrop-filter:blur(14px) saturate(150%);backdrop-filter:blur(14px) saturate(150%);border:1px solid rgba(255,255,255,.12)!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.10)!important;transition:background-color .3s,transform .3s!important;}
+a[class*="overflow-hidden"][class*="min-h-12"]:hover{background-color:rgba(255,255,255,.08)!important;transform:translateY(-1px);}
+a[class*="posting-entry"]{background-color:rgba(250,50,45,.60)!important;background-image:linear-gradient(180deg,rgba(255,255,255,.22),rgba(255,255,255,0) 62%)!important;-webkit-backdrop-filter:blur(16px) saturate(170%);backdrop-filter:blur(16px) saturate(170%);border:1px solid rgba(255,255,255,.30)!important;box-shadow:0 10px 26px rgba(0,0,0,.32), inset 0 1px 0 rgba(255,255,255,.30)!important;transition:transform .35s cubic-bezier(.32,.72,0,1),box-shadow .35s,background-color .3s!important;}
+a[class*="posting-entry"]:hover{transform:translateY(-1px);background-color:rgba(250,50,45,.72)!important;}
+article *{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}
+@keyframes pickcat-glass-rise{from{opacity:0;transform:translateY(14px);filter:blur(10px)}to{opacity:1;transform:none;filter:none}}
+article{animation:pickcat-glass-rise .65s cubic-bezier(.32,.72,0,1) both}
+@media (prefers-reduced-motion:reduce){article,a[class*="aspect-square"]{animation:none!important;transition:none!important}}
+`;
+
+    // 站点用 Tailwind 的 @layer + !important 锁色，把规则放进最先声明的 properties 层，
+    // 才能在 !important 层叠中压过它
+    style.textContent = '@layer properties {' + (isDark ? dark : light) + '}';
+}
+
+const POST_POPUP_HOST_ID = 'pickcat-post-popup-host';
+let postPopupClickHandler = null;
+let postPopupEscHandler = null;
+let postPopupOriginEl = null;
+let postPopupGeom = null;
+let postPopupList = [];
+let postPopupIndex = -1;
+let postPopupKeyHandler = null;
+
+function pickcatAbsUrl(u) {
+    const s = String(u || '');
+    if (!s) return '';
+    if (/^https?:/i.test(s) || /^data:/i.test(s)) return s;
+    return location.origin + (s.charAt(0) === '/' ? s : '/' + s);
+}
+
+function pickcatSanitizeHtml(html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = String(html || '');
+    tpl.content.querySelectorAll('script,style,iframe,object,embed,link,meta,form,input,textarea').forEach((n) => n.remove());
+    tpl.content.querySelectorAll('*').forEach((n) => {
+        Array.prototype.slice.call(n.attributes).forEach((at) => {
+            const name = String(at.name || '').toLowerCase();
+            if (name.indexOf('on') === 0) n.removeAttribute(at.name);
+            if ((name === 'href' || name === 'src') && /^\s*javascript:/i.test(at.value)) n.removeAttribute(at.name);
+        });
+    });
+    return tpl.content;
+}
+
+function pickcatFmtTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+function closePostPopup() {
+    const host = document.getElementById(POST_POPUP_HOST_ID);
+    if (postPopupEscHandler) {
+        document.removeEventListener('keydown', postPopupEscHandler);
+        postPopupEscHandler = null;
+    }
+    if (!host) return;
+    document.documentElement.style.removeProperty('overflow');
+
+    const panel = host.shadowRoot ? host.shadowRoot.querySelector('.panel') : null;
+    const mask = host.shadowRoot ? host.shadowRoot.querySelector('.mask') : null;
+    let from = postPopupGeom;
+    if (postPopupOriginEl && postPopupOriginEl.isConnected) {
+        const r = postPopupOriginEl.getBoundingClientRect();
+        from = { left: r.left, top: r.top, width: r.width, height: r.height };
+    }
+
+    if (panel && from) {
+        const pl = parseFloat(panel.style.left) || 0;
+        const pt = parseFloat(panel.style.top) || 0;
+        const pw = panel.offsetWidth || 1;
+        const ph = panel.offsetHeight || 1;
+        const sx = Math.max(0.12, from.width / pw);
+        const sy = Math.max(0.05, Math.min(1, from.height / ph));
+        panel.style.transition = 'transform 0.46s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.34s cubic-bezier(0.32, 0.72, 0, 1)';
+        panel.style.transform = 'translate(' + (from.left - pl) + 'px,' + (from.top - pt) + 'px) scale(' + sx + ',' + sy + ')';
+        panel.style.opacity = '0';
+        if (mask) mask.style.transition = 'opacity 0.34s cubic-bezier(0.32, 0.72, 0, 1)';
+        if (mask) mask.style.opacity = '0';
+        host.classList.add('pk-out');
+        setTimeout(() => {
+            if (host.parentNode) host.remove();
+            const dk = document.getElementById(POST_POPUP_DOCK_ID);
+            if (dk) dk.style.display = '';
+        }, 540);
+        return;
+    }
+
+    host.classList.add('pk-out');
+    setTimeout(() => {
+        if (host.parentNode) host.remove();
+        const dk = document.getElementById(POST_POPUP_DOCK_ID);
+        if (dk) dk.style.display = '';
+    }, 240);
+}
+
+function destroyPostPopup() {
+    const host = document.getElementById(POST_POPUP_HOST_ID);
+    if (postPopupEscHandler) {
+        document.removeEventListener('keydown', postPopupEscHandler);
+        postPopupEscHandler = null;
+    }
+    if (host) host.remove();
+    const dk = document.getElementById(POST_POPUP_DOCK_ID);
+    if (dk) dk.style.display = '';
+    document.documentElement.style.removeProperty('overflow');
+}
+
+const POST_POPUP_DOCK_ID = 'pickcat-post-popup-dock';
+const POST_POPUP_DOCK_MAX = 3;
+let postPopupDock = [];
+let postPopupCurrentId = '';
+let postPopupTitle = '';
+
+function collapsePostPopup() {
+    const host = document.getElementById(POST_POPUP_HOST_ID);
+    if (!host || !host.shadowRoot) return;
+    const shadow = host.shadowRoot;
+    const panel = shadow.querySelector('.panel');
+    const mask = shadow.querySelector('.mask');
+    const id = postPopupCurrentId;
+    const title = postPopupTitle;
+    if (postPopupEscHandler) {
+        document.removeEventListener('keydown', postPopupEscHandler);
+        postPopupEscHandler = null;
+    }
+    if (panel) {
+        const pl = parseFloat(panel.style.left) || 0;
+        const pt = parseFloat(panel.style.top) || 0;
+        const tx = 8 - pl;
+        const ty = window.innerHeight / 2 - pt - panel.offsetHeight * 0.62;
+        panel.style.transformOrigin = 'left center';
+        panel.style.transition = 'transform 0.48s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.38s cubic-bezier(0.32, 0.72, 0, 1)';
+        panel.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(0.16)';
+        panel.style.opacity = '0';
+        if (mask) {
+            mask.style.transition = 'opacity 0.3s cubic-bezier(0.32, 0.72, 0, 1)';
+            mask.style.opacity = '0';
+        }
+        shadow.querySelectorAll('.nav-btn').forEach((b) => {
+            b.style.transition = 'opacity 0.2s';
+            b.style.opacity = '0';
+            b.style.pointerEvents = 'none';
+        });
+    }
+    setTimeout(() => {
+        destroyPostPopup();
+        pushPostPopupDock(id, title);
+    }, 460);
+}
+
+function pushPostPopupDock(id, title) {
+    if (!id) return;
+    postPopupDock = postPopupDock.filter((d) => d.id !== id);
+    postPopupDock.push({ id, title: title || '帖子' });
+    while (postPopupDock.length > POST_POPUP_DOCK_MAX) postPopupDock.shift();
+    renderPostPopupDock();
+}
+
+function removePostPopupDock(id) {
+    postPopupDock = postPopupDock.filter((d) => d.id !== id);
+    renderPostPopupDock();
+}
+
+function renderPostPopupDock() {
+    const old = document.getElementById(POST_POPUP_DOCK_ID);
+    if (!postPopupDock.length) {
+        if (old) old.remove();
+        return;
+    }
+    const dark = isDarkMode();
+    let host = old;
+    if (!host) {
+        host = document.createElement('div');
+        host.id = POST_POPUP_DOCK_ID;
+        host.style.cssText = 'position:fixed;left:0;top:50%;transform:translateY(-50%);z-index:2147483000;pointer-events:none;';
+        host.attachShadow({ mode: 'open' });
+        document.documentElement.appendChild(host);
+    }
+    const shadow = host.shadowRoot;
+    shadow.innerHTML = `
+        <style>
+            :host { display: block; width: max-content; pointer-events: none; }
+            .dock { display: flex; flex-direction: column; gap: 8px; padding: 10px 0 10px 10px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", sans-serif; }
+            .card {
+                pointer-events: auto; width: 164px; box-sizing: border-box; cursor: pointer;
+                display: flex; align-items: center; gap: 8px; padding: 8px;
+                border-radius: 14px;
+                color: ${dark ? '#f2f6ff' : '#16213a'};
+                background: ${dark ? 'rgba(30,38,58,0.86)' : 'rgba(255,255,255,0.84)'};
+                -webkit-backdrop-filter: blur(24px) saturate(180%); backdrop-filter: blur(24px) saturate(180%);
+                border: 1px solid ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.9)'};
+                box-shadow: 0 10px 26px rgba(15,28,60,0.22), inset 0 1px 0 ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.9)'};
+                transition: transform 0.3s cubic-bezier(0.32,0.72,0,1), box-shadow 0.3s;
+            }
+            .card:hover { transform: translateX(6px) scale(1.03); }
+            .ava { width: 34px; height: 34px; border-radius: 10px; flex: 0 0 auto; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 800; color: #fff; background: linear-gradient(135deg, #fa322d, #ff8f6b); }
+            .txt { flex: 1; min-width: 0; }
+            .t { font-size: 11.5px; font-weight: 700; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+            .x { width: 18px; height: 18px; flex: 0 0 auto; border: none; border-radius: 50%; padding: 0; cursor: pointer; color: inherit; opacity: 0.5; font-size: 12px; line-height: 18px; text-align: center; background: transparent; }
+            .x:hover { opacity: 1; background: ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(15,25,50,0.10)'}; }
+            @keyframes pk-dock-in { from { opacity: 0; transform: translateX(-56px) scale(0.92); } to { opacity: 1; transform: none; } }
+        </style>
+        <div class="dock"></div>
+    `;
+    const dock = shadow.querySelector('.dock');
+    postPopupDock.forEach((d) => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.title = d.title;
+        const ava = document.createElement('div');
+        ava.className = 'ava';
+        ava.textContent = String(d.title || '帖').trim().charAt(0);
+        const txt = document.createElement('div');
+        txt.className = 'txt';
+        const t = document.createElement('div');
+        t.className = 't';
+        t.textContent = d.title;
+        txt.appendChild(t);
+        const x = document.createElement('button');
+        x.className = 'x';
+        x.title = '移除';
+        x.textContent = '×';
+        x.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            removePostPopupDock(d.id);
+        });
+        card.appendChild(ava);
+        card.appendChild(txt);
+        card.appendChild(x);
+        card.addEventListener('click', () => {
+            removePostPopupDock(d.id);
+            destroyPostPopup();
+            openPostPopup(d.id, null, null, 0);
+        });
+        dock.appendChild(card);
+    });
+}
+
+function collectPostList() {
+    const out = [];
+    const seen = {};
+    document.querySelectorAll('a[href*="/forum/post/"]').forEach((a) => {
+        if (a.closest('#' + POST_POPUP_HOST_ID)) return;
+        const art = a.closest('article');
+        if (!art) return;
+        const m = String(a.getAttribute('href') || '').match(/\/forum\/post\/([0-9a-zA-Z-]+)/);
+        if (!m || seen[m[1]]) return;
+        seen[m[1]] = 1;
+        out.push({ id: m[1], el: art });
+    });
+    return out;
+}
+
+function navPostPopup(dir) {
+    if (!postPopupList.length) return;
+    const next = postPopupIndex + dir;
+    if (next < 0 || next >= postPopupList.length) return;
+    const item = postPopupList[next];
+    postPopupIndex = next;
+    destroyPostPopup();
+    openPostPopup(item.id, null, item.el, dir);
+}
+
+function openPostPopup(topicId, cardRect, cardEl, dir) {
+    if (!topicId) return;
+    postPopupCurrentId = topicId;
+    postPopupTitle = '';
+    if (cardEl) {
+        const tA = cardEl.querySelector('a[href*="/forum/post/"]');
+        if (tA) postPopupTitle = String(tA.textContent || '').trim();
+    }
+    const old = document.getElementById(POST_POPUP_HOST_ID);
+    if (old) old.remove();
+    const dkOld = document.getElementById(POST_POPUP_DOCK_ID);
+    if (dkOld) dkOld.style.display = 'none';
+
+    const host = document.createElement('div');
+    host.id = POST_POPUP_HOST_ID;
+    document.documentElement.style.overflow = 'hidden';
+    const shadow = host.attachShadow({ mode: 'open' });
+    const dark = isDarkMode();
+
+    shadow.innerHTML = `
+        <style>
+            :host { all: initial; }
+            .mask {
+                position: fixed; inset: 0;
+                background: rgba(10, 16, 30, 0.42);
+                -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+                opacity: 0; transition: opacity 0.35s cubic-bezier(0.32, 0.72, 0, 1);
+            }
+            .panel {
+                position: fixed; display: flex; flex-direction: column; overflow: hidden;
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", sans-serif;
+                color: ${dark ? '#f2f6ff' : '#16213a'};
+                background: ${dark
+                    ? 'linear-gradient(180deg, rgba(26,34,52,0.92), rgba(18,24,38,0.90))'
+                    : 'linear-gradient(180deg, rgba(255,255,255,0.94), rgba(250,252,255,0.88))'};
+                -webkit-backdrop-filter: blur(30px) saturate(180%);
+                backdrop-filter: blur(30px) saturate(180%);
+                border: 1px solid ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.75)'};
+                border-radius: 26px;
+                box-shadow: 0 32px 90px rgba(10,20,45,0.34), inset 0 1px 0 ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.95)'};
+                transform-origin: top left;
+                will-change: transform, opacity;
+                opacity: 0;
+            }
+            .head { display: flex; align-items: flex-start; gap: 14px; padding: 20px 24px 14px; border-bottom: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,25,50,0.07)'}; }
+            .head-main { flex: 1; min-width: 0; }
+            .title { font-size: 19px; font-weight: 800; line-height: 1.4; margin: 0; letter-spacing: 0.2px; }
+            .sub { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; color: ${dark ? '#a9b6cd' : '#64748b'}; flex-wrap: wrap; }
+            .head-ava { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; flex: 0 0 auto; background: rgba(120,130,150,0.2); border: 1px solid ${dark ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.9)'}; }
+            .tag { padding: 2px 9px; border-radius: 999px; font-size: 11px; background: ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(250,50,45,0.08)'}; color: ${dark ? '#ffb3b0' : '#e14b45'}; }
+            .open-btn {
+                width: 32px; height: 32px; border-radius: 50%; border: none; cursor: pointer; flex: 0 0 auto;
+                display: flex; align-items: center; justify-content: center; padding: 0;
+                background: ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(15,25,50,0.06)'};
+                color: inherit;
+                transition: transform 0.25s cubic-bezier(0.32,0.72,0,1), background 0.25s;
+            }
+            .open-btn:hover { transform: scale(1.1); background: ${dark ? 'rgba(255,255,255,0.18)' : 'rgba(15,25,50,0.12)'}; }
+            .open-btn:active { transform: scale(0.94); }
+            .open-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+            .min-btn {
+                width: 32px; height: 32px; border-radius: 50%; border: none; cursor: pointer; flex: 0 0 auto;
+                display: flex; align-items: center; justify-content: center; padding: 0;
+                background: ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(15,25,50,0.06)'};
+                color: inherit;
+                transition: transform 0.25s cubic-bezier(0.32,0.72,0,1), background 0.25s;
+            }
+            .min-btn:hover { transform: scale(1.1); background: ${dark ? 'rgba(255,255,255,0.18)' : 'rgba(15,25,50,0.12)'}; }
+            .min-btn:active { transform: scale(0.94); }
+            .min-btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+            .close {
+                width: 32px; height: 32px; border-radius: 50%; border: none; cursor: pointer; flex: 0 0 auto;
+                background: ${dark ? 'rgba(255,255,255,0.10)' : 'rgba(15,25,50,0.06)'};
+                color: inherit; font-size: 17px; line-height: 32px; text-align: center;
+                transition: transform 0.25s cubic-bezier(0.32,0.72,0,1), background 0.25s;
+            }
+            .close:hover { transform: rotate(90deg) scale(1.08); background: ${dark ? 'rgba(255,255,255,0.18)' : 'rgba(15,25,50,0.12)'}; }
+            .body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 360px; }
+            .post { overflow: auto; padding: 18px 26px 30px; font-size: 14.5px; line-height: 1.78; }
+            .post img { max-width: 100%; border-radius: 12px; }
+            .post p { margin: 0 0 14px; }
+            .post a { color: ${dark ? '#8ab4ff' : '#2f6fe4'}; }
+            .comments { min-height: 0; display: flex; flex-direction: column; border-left: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,25,50,0.07)'}; background: ${dark ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.42)'}; }
+            .c-head { padding: 14px 18px 10px; font-size: 13px; font-weight: 700; letter-spacing: 0.3px; border-bottom: 1px solid ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,25,50,0.05)'}; }
+            .c-list { overflow: auto; padding: 6px 14px 22px; }
+            .c-item { display: flex; gap: 10px; padding: 12px 6px; border-bottom: 1px solid ${dark ? 'rgba(255,255,255,0.06)' : 'rgba(15,25,50,0.05)'}; animation: pk-c-in 0.4s cubic-bezier(0.32,0.72,0,1) both; }
+            .c-item.c-reply { border-bottom: none; padding: 9px 6px 9px 10px; background: ${dark ? 'rgba(255,255,255,0.035)' : 'rgba(250,50,45,0.035)'}; border-left: 2px solid ${dark ? 'rgba(255,120,115,0.5)' : 'rgba(250,50,45,0.35)'}; border-radius: 0 10px 10px 0; }
+            .c-ava { width: 30px; height: 30px; border-radius: 50%; object-fit: cover; flex: 0 0 auto; background: rgba(120,130,150,0.2); }
+            .c-ava.c-ava-sm { width: 22px; height: 22px; }
+            .c-floor { font-size: 10.5px; font-weight: 700; color: ${dark ? '#ffb3b0' : '#e14b45'}; padding: 1px 6px; border-radius: 6px; background: ${dark ? 'rgba(250,50,45,0.16)' : 'rgba(250,50,45,0.09)'}; }
+            .c-reply-to { display: flex; align-items: center; gap: 6px; margin: 2px 0 4px; font-size: 11px; color: ${dark ? '#93a1b8' : '#8a96ab'}; }
+            .c-reply-to b { font-weight: 700; }
+            .c-main { flex: 1; min-width: 0; }
+            .c-top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+            .c-name { font-size: 12.5px; font-weight: 700; }
+            .c-time { font-size: 11px; color: ${dark ? '#93a1b8' : '#8a96ab'}; }
+            .c-body { font-size: 13.5px; line-height: 1.7; margin-top: 4px; word-break: break-word; }
+            .c-body p { margin: 0 0 6px; }
+            .c-body img { max-width: 100%; border-radius: 8px; }
+            .c-like { margin-top: 4px; font-size: 11px; color: ${dark ? '#93a1b8' : '#98a3b7'}; }
+            .loading { padding: 40px 20px; text-align: center; font-size: 13px; color: ${dark ? '#a9b6cd' : '#7b879c'}; }
+            .err { padding: 40px 20px; text-align: center; font-size: 13px; color: #e05252; }
+            .nav-btn {
+                position: fixed; top: 50%; transform: translateY(-50%); z-index: 2;
+                width: 54px; height: 54px; border-radius: 50%; border: none; cursor: pointer;
+                display: flex; align-items: center; justify-content: center;
+                font-size: 26px; line-height: 1; padding: 0 0 4px;
+                color: ${dark ? '#f2f6ff' : '#16213a'};
+                background: ${dark ? 'rgba(38,48,70,0.72)' : 'rgba(255,255,255,0.72)'};
+                -webkit-backdrop-filter: blur(22px) saturate(180%);
+                backdrop-filter: blur(22px) saturate(180%);
+                border: 1px solid ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.8)'};
+                box-shadow: 0 12px 32px rgba(10,20,45,0.26), inset 0 1px 0 ${dark ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.9)'};
+                transition: transform 0.3s cubic-bezier(0.32,0.72,0,1), opacity 0.25s, background 0.25s;
+            }
+            .nav-btn:hover { transform: translateY(-50%) scale(1.1); }
+            .nav-btn:active { transform: translateY(-50%) scale(0.94); }
+            .nav-btn[disabled] { opacity: 0.28; cursor: default; transform: translateY(-50%); }
+            @keyframes pk-c-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+            @media (max-width: 820px) {
+                .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) 42vh; }
+                .comments { border-left: none; border-top: 1px solid ${dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,25,50,0.07)'}; }
+            }
+        </style>
+        <div class="mask"></div>
+        <button class="nav-btn nav-prev" title="上一个帖子（←）">‹</button>
+        <button class="nav-btn nav-next" title="下一个帖子（→）">›</button>
+        <div class="panel">
+            <div class="head">
+                <img class="head-ava" alt="">
+                <div class="head-main">
+                    <h1 class="title">加载中…</h1>
+                    <div class="sub"></div>
+                </div>
+                <button class="min-btn" title="收起（堆叠到左侧）">
+                    <svg viewBox="0 0 24 24"><path d="M15 4l-7 8 7 8"/></svg>
+                </button>
+                <button class="open-btn" title="在新标签打开原帖">
+                    <svg viewBox="0 0 24 24"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>
+                </button>
+                <button class="close" title="关闭">×</button>
+            </div>
+            <div class="body">
+                <div class="post"><div class="loading">正在读取帖子…</div></div>
+                <aside class="comments">
+                    <div class="c-head">评论</div>
+                    <div class="c-list"><div class="loading">正在读取评论…</div></div>
+                </aside>
+            </div>
+        </div>
+    `;
+
+    document.documentElement.appendChild(host);
+
+    const panel = shadow.querySelector('.panel');
+    const mask = shadow.querySelector('.mask');
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const panelW = Math.min(1080, vw - 72);
+    const panelH = Math.min(760, vh - 88);
+    const panelLeft = Math.round((vw - panelW) / 2);
+    const panelTop = Math.round((vh - panelH) / 2);
+    panel.style.width = panelW + 'px';
+    panel.style.height = panelH + 'px';
+    panel.style.left = panelLeft + 'px';
+    panel.style.top = panelTop + 'px';
+
+    const from = cardRect && cardRect.width > 40
+        ? cardRect
+        : { left: panelLeft, top: panelTop, width: panelW * 0.72, height: 90 };
+    postPopupGeom = from;
+    postPopupOriginEl = cardEl || null;
+
+    const prevBtn = shadow.querySelector('.nav-prev');
+    const nextBtn = shadow.querySelector('.nav-next');
+    prevBtn.style.left = (panelLeft - 27) + 'px';
+    nextBtn.style.left = (panelLeft + panelW - 27) + 'px';
+    prevBtn.disabled = postPopupIndex <= 0;
+    nextBtn.disabled = postPopupIndex < 0 || postPopupIndex >= postPopupList.length - 1;
+    prevBtn.addEventListener('click', () => navPostPopup(-1));
+    nextBtn.addEventListener('click', () => navPostPopup(1));
+    const dx = from.left - panelLeft;
+    const dy = from.top - panelTop;
+    const sx = Math.max(0.2, from.width / panelW);
+    const sy = Math.max(0.08, Math.min(1, from.height / panelH));
+    if (dir) {
+        panel.style.transform = 'translateX(' + (dir > 0 ? 96 : -96) + 'px) scale(0.97)';
+        mask.style.opacity = '1';
+    } else {
+        panel.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(' + sx + ',' + sy + ')';
+    }
+    panel.style.opacity = '0';
+
+    requestAnimationFrame(() => {
+        mask.style.opacity = '1';
+        panel.style.transition = 'transform 0.55s cubic-bezier(0.32, 0.72, 0, 1), opacity 0.42s cubic-bezier(0.32, 0.72, 0, 1)';
+        panel.style.transform = 'none';
+        panel.style.opacity = '1';
+    });
+
+    mask.addEventListener('click', closePostPopup);
+    shadow.querySelector('.close').addEventListener('click', closePostPopup);
+    shadow.querySelector('.min-btn').addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        collapsePostPopup();
+    });
+    shadow.querySelector('.open-btn').addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        window.open(location.origin + '/forum/post/' + encodeURIComponent(topicId), '_blank', 'noopener');
+    });
+    postPopupEscHandler = (ev) => {
+        if (ev.key === 'Escape') { closePostPopup(); return; }
+        if (ev.key === 'ArrowLeft') { ev.preventDefault(); navPostPopup(-1); return; }
+        if (ev.key === 'ArrowRight') { ev.preventDefault(); navPostPopup(1); }
+    };
+    document.addEventListener('keydown', postPopupEscHandler);
+
+    const titleEl = shadow.querySelector('.title');
+    const subEl = shadow.querySelector('.sub');
+    const headAva = shadow.querySelector('.head-ava');
+    const postEl = shadow.querySelector('.post');
+    const cHead = shadow.querySelector('.c-head');
+    const cList = shadow.querySelector('.c-list');
+
+    Promise.all([
+        fetch('/api/v1/topics/' + encodeURIComponent(topicId), { credentials: 'same-origin' }).then((r) => r.json()),
+        fetch('/api/v1/topics/' + encodeURIComponent(topicId) + '/posts?limit=100&sort=earliest', { credentials: 'same-origin' })
+            .then((r) => r.json()).catch(() => ({ items: [] }))
+    ]).then(([topic, posts]) => {
+        if (!topic || !topic.title) throw new Error('empty');
+        titleEl.textContent = topic.title;
+        postPopupTitle = topic.title;
+
+        const tc = topic.tags && topic.tags.length ? topic.tags.slice(0, 3) : [];
+        const meta = document.createElement('span');
+        meta.textContent = (topic.author && topic.author.username ? topic.author.username : '')
+            + ' · ' + pickcatFmtTime(topic.createdAt)
+            + ' · 👁 ' + (topic.viewCount || 0)
+            + ' · 💬 ' + (topic.replyCount || 0);
+        subEl.appendChild(meta);
+        tc.forEach((t) => {
+            const s = document.createElement('span');
+            s.className = 'tag';
+            s.textContent = '#' + t.name;
+            subEl.appendChild(s);
+        });
+
+        const av = topic.author && topic.author.avatar;
+        const avSrc = av && av.url ? pickcatAbsUrl(av.url) : (av && av.id ? '/api/v1/avatars/' + av.id : '');
+        if (avSrc) { headAva.src = avSrc; headAva.style.visibility = 'visible'; } else { headAva.style.visibility = 'hidden'; }
+
+        postEl.innerHTML = '';
+        const frag = pickcatSanitizeHtml(topic.firstPost && topic.firstPost.cookedHtml ? topic.firstPost.cookedHtml : '');
+        postEl.appendChild(frag);
+
+        const items = (posts && posts.items) ? posts.items : [];
+        const byNum = {};
+        items.forEach((p) => { p.__kids = []; byNum[p.postNumber] = p; });
+        const roots = [];
+        items.forEach((p) => {
+            const parent = p.replyToPostNumber > 1 ? byNum[p.replyToPostNumber] : null;
+            if (parent) parent.__kids.push(p);
+            else roots.push(p);
+        });
+        const byFloor = (a, b) => (a.postNumber || 0) - (b.postNumber || 0);
+        roots.sort(byFloor);
+        const total = topic.replyCount || items.length;
+        cHead.textContent = items.length >= total ? ('全部评论（' + total + '）') : ('评论（已载入 ' + items.length + ' / 共 ' + total + '）');
+        cList.innerHTML = '';
+        if (!items.length) {
+            const empty = document.createElement('div');
+            empty.className = 'loading';
+            empty.textContent = '还没有评论';
+            cList.appendChild(empty);
+            return;
+        }
+        let seq = 0;
+        const renderOne = (p, depth) => {
+            p.__kids.sort(byFloor);
+            const d = Math.min(depth, 3);
+            const row = document.createElement('div');
+            row.className = 'c-item' + (depth > 0 ? ' c-reply' : '');
+            row.style.marginLeft = d * 16 + 'px';
+            row.style.animationDelay = Math.min(seq++, 12) * 0.03 + 's';
+
+            const ava = document.createElement('img');
+            ava.className = 'c-ava' + (depth > 0 ? ' c-ava-sm' : '');
+            ava.loading = 'lazy';
+            ava.alt = '';
+            const pa = p.author && p.author.avatar;
+            const paSrc = pa && pa.url ? pickcatAbsUrl(pa.url) : (pa && pa.id ? '/api/v1/avatars/' + pa.id : '');
+            if (paSrc) ava.src = paSrc;
+            row.appendChild(ava);
+
+            const main = document.createElement('div');
+            main.className = 'c-main';
+
+            const top = document.createElement('div');
+            top.className = 'c-top';
+            const floor = document.createElement('span');
+            floor.className = 'c-floor';
+            floor.textContent = '#' + (p.postNumber || '');
+            const name = document.createElement('span');
+            name.className = 'c-name';
+            name.textContent = (p.author && p.author.username) ? p.author.username : '匿名';
+            const time = document.createElement('span');
+            time.className = 'c-time';
+            time.textContent = pickcatFmtTime(p.createdAt);
+            top.appendChild(floor);
+            top.appendChild(name);
+            top.appendChild(time);
+            main.appendChild(top);
+
+            if (p.replyToPostNumber && p.replyToPostNumber > 1) {
+                const to = document.createElement('div');
+                to.className = 'c-reply-to';
+                const parent = byNum[p.replyToPostNumber];
+                to.textContent = '↳ 回复 #' + p.replyToPostNumber + (parent && parent.author && parent.author.username ? ' ' + parent.author.username : '');
+                main.appendChild(to);
+            }
+
+            const body = document.createElement('div');
+            body.className = 'c-body';
+            body.appendChild(pickcatSanitizeHtml(p.cookedHtml));
+            main.appendChild(body);
+
+            if (p.likeCount) {
+                const like = document.createElement('div');
+                like.className = 'c-like';
+                like.textContent = '♥ ' + p.likeCount;
+                main.appendChild(like);
+            }
+
+            row.appendChild(main);
+            cList.appendChild(row);
+            p.__kids.forEach((k) => renderOne(k, depth + 1));
+        };
+        roots.forEach((p) => renderOne(p, 0));
+
+        if (total > items.length) {
+            const more = document.createElement('div');
+            more.className = 'loading';
+            more.textContent = '仅显示前 ' + items.length + ' 条，共 ' + total + ' 条（可在原帖查看全部）';
+            cList.appendChild(more);
+        }
+    }).catch(() => {
+        postEl.innerHTML = '<div class="err">读取失败，请稍后再试</div>';
+        cList.innerHTML = '<div class="err">读取失败</div>';
+    });
+}
+
+function applyPostPopup(enabled) {
+    if (!enabled) {
+        if (postPopupClickHandler) {
+            window.removeEventListener('click', postPopupClickHandler, true);
+            postPopupClickHandler = null;
+        }
+        closePostPopup();
+        postPopupDock = [];
+        renderPostPopupDock();
+        return;
+    }
+    if (postPopupClickHandler) return;
+
+    postPopupClickHandler = (ev) => {
+        if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+        // 编辑器/刷帖模块里那套浮层预览更完整（评论、上下篇、大图、目录），
+        // 它开着时这里直接让位，避免一次点击弹出两层浮窗。
+        if (window.__PCO_OVERLAY_ACTIVE__) return;
+        if (location.pathname.indexOf('/forum/post/') === 0) return;
+        const target = ev.target;
+        if (!target || !target.closest) return;
+        if (target.closest('#' + POST_POPUP_HOST_ID) || target.closest('#' + POST_POPUP_DOCK_ID) || target.closest('#pickcat-settings-host')) return;
+        const art = target.closest('article');
+        if (!art) return;
+        // 整张卡片都能点开浮窗；只放过卡片内的按钮类控件（点赞、回复、菜单等）
+        if (target.closest('button, [role="button"], input, textarea, select')) return;
+        const link = art.querySelector('a[href*="/forum/post/"]');
+        if (!link) return;
+        const m = String(link.getAttribute('href') || '').match(/\/forum\/post\/([0-9a-zA-Z-]+)/);
+        if (!m) return;
+        postPopupList = collectPostList();
+        postPopupIndex = postPopupList.findIndex((x) => x.id === m[1]);
+        if (postPopupIndex < 0) {
+            postPopupList.unshift({ id: m[1], el: art });
+            postPopupIndex = 0;
+        }
+        const rect = art.getBoundingClientRect();
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        openPostPopup(m[1], { left: rect.left, top: rect.top, width: rect.width, height: rect.height }, art);
+    };
+    window.addEventListener('click', postPopupClickHandler, true);
+}
+
+function applyHideCat(hide) {
+    let style = document.getElementById('pickcat-hide-cat-style');
+    if (hide) {
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'pickcat-hide-cat-style';
+            document.head.appendChild(style);
+        }
+        style.textContent = `
+            img[src*="home-decoration"], img[src*="search-decoration"], img[src*="post-composer-decoration"] { display: none !important; }
+            [style*="home-decoration"], [style*="search-decoration"] { background-image: none !important; }
+        `;
+    } else {
+        if (style) style.remove();
+    }
+}
+
+// ==========================================
+// 模块 2：社区优化
+// ==========================================
+// ---- 创作栏快捷入口（Kitten3 / Kitten4 / BoxPlay / VOXA）----
+// 做法统一：克隆站点现有的 KittenN 卡片，只换标题 / 图标 / 链接 / 简介，
+// 原节点一根手指都不动，关掉开关就把克隆删掉，页面当场回到原样。
+const KITTEN3_DESC = '和搭积木一样有趣的编程';
+const CREATION_SHORTCUTS = [
+    { id: 'pickcat-custom-kitten4', title: 'Kitten4', url: 'https://kitten4.codemao.cn/', icon: 'icons/kitten4.png', desc: '体验全新升级的源码编辑器' },
+    { id: 'pickcat-custom-kitten3', title: 'Kitten3', url: 'https://kitten.codemao.cn/', icon: 'icons/kitten3.png', desc: KITTEN3_DESC },
+    { id: 'pickcat-custom-boxplay', title: 'BoxPlay', url: 'https://boxplay.dao3.fun/', icon: 'icons/boxplay.png', desc: '把想象变成作品' },
+    { id: 'pickcat-custom-voxa', title: 'VOXA', url: 'https://staging-local.dao3.fun/voxa/', icon: 'icons/dao3.png', desc: '岛3模型在线编辑器' }
+];
+const SHORTCUT_BY_TITLE = {};
+CREATION_SHORTCUTS.forEach(sc => { SHORTCUT_BY_TITLE[sc.title] = sc; });
+
+function shortLabelOf(el) {
+    const span = el.querySelector('span');
+    const fromSpan = span ? span.textContent.trim() : '';
+    const fromAria = (el.getAttribute('aria-label') || '').trim();
+    const fromAll = (el.textContent || '').trim();
+    return fromSpan || fromAria || fromAll;
+}
+
+function injectCreationShortcuts() {
+    // 开关关着：把已经插进去的克隆全撤掉（不等刷新）
+    if (!config.kitten4) { removeCreationShortcuts(); return; }
+
+    // 修历史遗留：早期误把帖子链接当模板克隆出来的入口，没有 data-pickcat-sc 标记，删掉重建
+    document.querySelectorAll('a[id^="pickcat-custom-"]').forEach((el) => {
+        if (el.getAttribute('data-pickcat-sc') !== el.id) el.remove();
+    });
+
+    // 模板必须是创作栏里的编辑器入口：外链 codemao / dao3，主标题短，不能是帖子 / 搜索 / 个人页
+    const isEditorEntry = (link) => {
+        if (CREATION_SHORTCUTS.some(sc => sc.id === link.id)) return false;
+        const href = link.getAttribute('href') || '';
+        if (!href) return false;
+        if (href.indexOf('/forum') >= 0 || href.indexOf('/post') >= 0 ||
+            href.indexOf('/search') >= 0 || href.indexOf('/profile') >= 0) return false;
+        if (!(/codemao\.cn/i.test(href) || /dao3\.fun/i.test(href))) return false;
+        const label = shortLabelOf(link);
+        if (!label || label.length > 24) return false;
+        return link.textContent.includes('KittenN');
+    };
+
+    let template = null;
+    document.querySelectorAll('a').forEach(link => {
+        if (template) return;
+        if (isEditorEntry(link)) template = link;
+    });
+    if (!template) return;
+
+    const parent = template.parentNode;
+    if (!parent || !parent.isConnected) return;
+
+    // 按顺序接在 KittenN 后面：Kitten4 → Kitten3 → BoxPlay → VOXA
+    let anchor = template;
+    CREATION_SHORTCUTS.forEach(sc => {
+        let node = document.getElementById(sc.id);
+        if (!node) {
+            node = template.cloneNode(true);
+            node.id = sc.id;
+            node.href = sc.url;
+            node.target = '_blank';
+            node.setAttribute('data-pickcat-sc', sc.id);
+            node.setAttribute('aria-label', sc.title);
+            const img = node.querySelector('img');
+            if (img) {
+                // 站点的图标是 <img srcset="/_ipx/s_28x28/… 1x, … 2x">。
+                // 只改 src 的话浏览器仍会按 srcset 取图 —— 结果要么显示 KittenN 的图标，
+                // 要么因为候选地址异常而整个空白（就是一个空的深色方块），所以先摘掉 srcset / sizes。
+                img.removeAttribute('srcset');
+                img.removeAttribute('sizes');
+                img.removeAttribute('loading');
+                img.src = safeGetURL(sc.icon);
+                img.style.objectFit = 'contain';
+                // 站点的 <span data-image-state> 只在图片加载完成后才恢复显示；克隆节点里这个状态
+                // 是跟着原生节点一起复制过来的，可能停在占位态，这里直接标记为已加载。
+                const shell = img.parentElement;
+                if (shell && shell.hasAttribute('data-image-state')) shell.setAttribute('data-image-state', 'loaded');
+            }
+            const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+            let textNode;
+            while ((textNode = walker.nextNode())) {
+                if (textNode.nodeValue.includes('KittenN')) {
+                    textNode.nodeValue = textNode.nodeValue.replace('KittenN', sc.title);
+                    break;
+                }
+            }
+            // 副标题那行小字换成自己的简介（原生文案是 KittenN 的「三端合一…」）
+            node.querySelectorAll('span, div, p').forEach(el => {
+                if (el.children.length === 0 && el.textContent.trim().startsWith('三端合一')) {
+                    el.textContent = sc.desc;
+                }
+            });
+            if (anchor.parentNode !== parent || !anchor.isConnected) anchor = template;
+            parent.insertBefore(node, anchor.nextSibling);
+        }
+        anchor = node;
+    });
+}
+
+function removeCreationShortcuts() {
+    CREATION_SHORTCUTS.forEach(sc => {
+        const node = document.getElementById(sc.id);
+        if (node) node.remove();
+    });
+}
+
+// 兼容旧调用名（别的地方还在用）
+function injectKitten4() { injectCreationShortcuts(); }
+function injectKitten3() { /* 已并入 injectCreationShortcuts */ }
+function removeKitten4() { removeCreationShortcuts(); }
+function removeKitten3() { /* 已并入 removeCreationShortcuts */ }
+
+function processLinks() {
+    const currentHost = window.location.hostname;
+    document.querySelectorAll('a').forEach(link => {
+        const href = link.getAttribute('href');
+        if (!href || href.includes('/forum/category/')) return;
+        if (!href.startsWith('#') && !href.includes(currentHost) && !href.startsWith('javascript:') && !href.startsWith('/')) {
+            link.setAttribute('target', '_blank');
+            if (!link.dataset.externalHooked) {
+                link.dataset.externalHooked = 'true';
+                link.addEventListener('click', function(e) {
+                    if (e.button === 0) { e.preventDefault(); e.stopPropagation(); window.open(href, '_blank'); }
+                });
+            }
+        }
+    });
+}
+
+// ==========================================
+// 模块 3：首页倒反天罡
+// ==========================================
+// ---- 倒反天罡：原节点保留在 DOM 里只是隐藏，另插一个克隆节点做新布局 ----
+// 这样做的好处：开关从「开」拨回「关」时，删掉克隆节点 + 去掉隐藏标记就完事，
+// 不用刷新页面，也不会破坏 React 管理的原节点。
+
+const CLONE_FLAG = 'data-pickcat-clone';
+const HIDDEN_FLAG = 'data-pickcat-hidden';
+
+function revertByKind(kind, containerClass) {
+    document.querySelectorAll(`[${CLONE_FLAG}="${kind}"]`).forEach(node => node.remove());
+    document.querySelectorAll(`[${HIDDEN_FLAG}="${kind}"]`).forEach(node => node.removeAttribute(HIDDEN_FLAG));
+    if (containerClass) {
+        document.querySelectorAll('.' + containerClass).forEach(box => box.classList.remove(containerClass));
+    }
+}
+
+function revertCreationCards() {
+    revertByKind('creation', 'pickcat-grid-layout');
+}
+
+function revertCategoryList() {
+    revertByKind('category', 'pickcat-category-listified');
+}
+
+function isCreationLink(a) {
+    // 「创作」区那一列入口都是外链编辑器（codemao / dao3）或我们注入的 pickcat-custom-* 克隆
+    if (a.hasAttribute(CLONE_FLAG)) return false;
+    if (a.id && a.id.indexOf('pickcat-custom-') === 0) return true;
+    const href = a.getAttribute('href') || '';
+    if (!href) return false;
+    if (href.indexOf('/forum') >= 0 || href.indexOf('/post') >= 0 ||
+        href.indexOf('/search') >= 0 || href.indexOf('/profile') >= 0) return false;
+    return /codemao\.cn/i.test(href) || /dao3\.fun/i.test(href);
+}
+
+function transformCreationCards() {
+    if (!config.creationGrid) { revertCreationCards(); return; }
+
+    // 标题必须是「纯文字」的 创作，且它的下一个兄弟容器里真有编辑器入口；
+    // 搜索结果页上的外层容器也满足 textContent==='创作'，以前会误把整页结果当成创作列表重排
+    const candidates = Array.from(document.querySelectorAll('h2, h3, div'))
+        .filter((el) => el.textContent.trim() === '创作')
+        .filter((el) => el.tagName !== 'DIV' || el.children.length === 0);
+
+    let heading = null;
+    let listContainer = null;
+    for (let i = 0; i < candidates.length; i++) {
+        const box = candidates[i].nextElementSibling;
+        if (!box || box.tagName !== 'DIV') continue;
+        const links = Array.from(box.querySelectorAll('a')).filter(isCreationLink);
+        if (links.length === 0) continue;
+        heading = candidates[i];
+        listContainer = box;
+        break;
+    }
+    if (!heading || !listContainer) { revertCreationCards(); return; }
+    if (listContainer.classList.contains('pickcat-grid-layout')) return;
+
+    const items = Array.from(listContainer.querySelectorAll('a')).filter(isCreationLink);
+    if (items.length === 0) { revertCreationCards(); return; }
+
+    listContainer.classList.add('pickcat-grid-layout');
+
+    const sawShortcut = {};
+    items.forEach(item => {
+        const href = item.getAttribute('href');
+        const titleText = item.querySelector('span.flex-1')?.textContent.trim() || item.textContent.trim();
+        const imgSrc = item.querySelector('img')?.getAttribute('src');
+        const sc = SHORTCUT_BY_TITLE[titleText];
+        if (sc) sawShortcut[titleText] = true;
+
+        let descText = '';
+        if (sc) {
+            descText = sc.desc;
+        } else if (titleText.includes('Python') || titleText.includes('Py') || titleText.includes('海龟')) {
+            descText = '学习python，如此简单';
+        } else if (titleText.includes('KittenN') || titleText.includes('KN')) {
+            descText = '三端合一的新一代编辑器';
+        } else if (titleText.includes('CoCo')) {
+            descText = '让世界没有难做的App';
+        }
+
+        const clone = document.createElement('a');
+        clone.setAttribute(CLONE_FLAG, 'creation');
+        clone.className = "overflow-visible flex aspect-square w-full min-w-0 flex-col rounded-lg p-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50 bg-(--ui-card-translucent) text-default hover:bg-(--ui-card-interactive)";
+        if (href) clone.setAttribute('href', href);
+        if (href && href.startsWith('http') && !href.includes(location.hostname)) {
+            clone.setAttribute('target', '_blank');
+        }
+        if (titleText) clone.setAttribute('aria-label', titleText);
+
+        let innerHtml = `
+            <div data-slot="body" class="p-4 sm:p-6 min-w-0 contents">
+                <span class="text-[15px] leading-[1.4] font-bold desktop:text-base">${titleText}</span>
+                <span class="mt-1 text-[11px] leading-4 text-muted">${descText}</span>
+        `;
+
+        if (imgSrc) {
+            let finalImgSrc = imgSrc;
+            if (titleText === 'Kitten4') finalImgSrc = safeGetURL('icons/kitten4.png');
+            if (titleText === 'Kitten3') finalImgSrc = safeGetURL('icons/kitten3.png');
+
+            innerHtml += `
+                <span class="inline-flex shrink-0 items-center justify-center rounded-md bg-info/10 text-info mt-auto size-9 self-end">
+                    <img src="${finalImgSrc}" alt="" class="size-6 object-contain">
+                </span>
+            `;
+        } else {
+            innerHtml += `
+                <span class="inline-flex shrink-0 items-center justify-center rounded-md bg-info/10 text-info mt-auto size-9 self-end">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="iconify iconify--mingcute" width="1em" height="1em" viewBox="0 0 24 24" style="font-size: 24px;"><path fill="none" stroke="currentColor" stroke-width="2" d="M21.526 6.5c.461.798-.064 2.054-1.74 3.656a8 8 0 0 1-13.274 7.665c-2.227.65-3.577.478-4.038-.32m0 0c.828 1.434 4.53.847 11.026-2.903s8.855-6.663 8.026-8.098c-.415-.72-1.744-.82-3.69-.325a.53.53 0 0 1-.484-.121a8 8 0 0 0-13.179 7.61a.53.53 0 0 1-.137.48C2.634 15.58 2.058 16.78 2.474 17.5Z"></path></svg>
+                </span>
+            `;
+        }
+        innerHtml += `</div>`;
+        clone.innerHTML = innerHtml;
+
+        const parent = item.parentNode;
+        if (!parent) return;
+        parent.insertBefore(clone, item.nextSibling);
+        item.setAttribute(HIDDEN_FLAG, 'creation');
+    });
+
+    // 兜底：某个快捷入口没被收成卡（例如克隆节点晚于本次渲染才出现），
+    // 就在网格里补一张同款卡，保证 K3/K4/BoxPlay/VOXA 一个都不缺。
+    if (config.kitten4) {
+        CREATION_SHORTCUTS.forEach((item) => {
+            if (sawShortcut[item.title]) return;
+            if (listContainer.querySelector('#' + item.id)) return;
+            const card = document.createElement('a');
+            card.setAttribute(CLONE_FLAG, 'creation');
+            card.setAttribute('data-pickcat-shortcut', item.title);
+            card.className = "overflow-visible flex aspect-square w-full min-w-0 flex-col rounded-lg p-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50 bg-(--ui-card-translucent) text-default hover:bg-(--ui-card-interactive)";
+            card.setAttribute('href', item.url);
+            card.setAttribute('target', '_blank');
+            card.setAttribute('aria-label', item.title);
+            card.innerHTML = `
+            <div data-slot="body" class="p-4 sm:p-6 min-w-0 contents">
+                <span class="text-[15px] leading-[1.4] font-bold desktop:text-base">${item.title}</span>
+                <span class="mt-1 text-[11px] leading-4 text-muted">${item.desc}</span>
+                <span class="inline-flex shrink-0 items-center justify-center rounded-md bg-info/10 text-info mt-auto size-9 self-end">
+                    <img src="${safeGetURL(item.icon)}" alt="" class="size-6 object-contain">
+                </span>
+            </div>`;
+
+            const anchor = listContainer.querySelector('[aria-label="Kitten4"]') ||
+                           listContainer.querySelector('[aria-label="KittenN"]');
+            if (anchor && anchor.parentNode) anchor.parentNode.insertBefore(card, anchor.nextSibling);
+            else listContainer.appendChild(card);
+        });
+    }
+}
+
+function transformCategoriesToList() {
+    if (!config.categoryList) { revertCategoryList(); return; }
+
+    const firstCard = document.querySelector(`a[aria-label="创作与作品"]:not([${CLONE_FLAG}])`);
+    if (!firstCard) return;
+
+    const listContainer = firstCard.parentElement;
+    if (!listContainer) return;
+    if (listContainer.classList.contains('pickcat-category-listified')) return;
+
+    const items = Array.from(listContainer.querySelectorAll('a')).filter(a => !a.hasAttribute(CLONE_FLAG));
+    if (items.length === 0) return;
+
+    listContainer.classList.add('pickcat-category-listified');
+
+    items.forEach(item => {
+        const titleText = item.querySelector('span.font-bold')?.textContent.trim() || item.getAttribute('aria-label') || '';
+        const descText = item.querySelector('span.text-muted')?.textContent.trim() || '';
+        const href = item.getAttribute('href');
+
+        const iconSpan = item.querySelector('span.inline-flex');
+        const iconSvg = iconSpan ? iconSpan.querySelector('svg') : null;
+        const iconBgClass = iconSpan ? iconSpan.className : 'bg-info/10 text-info';
+
+        const clone = document.createElement('a');
+        clone.setAttribute(CLONE_FLAG, 'category');
+        clone.className = "flex items-center gap-4 w-full rounded-lg p-3 bg-(--ui-card-translucent) text-default hover:bg-(--ui-card-interactive) transition-colors";
+        if (href) clone.setAttribute('href', href);
+        if (href && href.startsWith('http') && !href.includes(location.hostname)) {
+            clone.setAttribute('target', '_blank');
+        }
+        if (titleText) clone.setAttribute('aria-label', titleText);
+
+        let newHtml = '';
+        if (iconSvg) {
+            // 克隆一份再改，别动原节点
+            const svgCopy = iconSvg.cloneNode(true);
+            svgCopy.setAttribute('style', 'font-size: 26px;');
+            newHtml += `<div class="flex items-center justify-center size-12 shrink-0 rounded-xl ${iconBgClass}">${svgCopy.outerHTML}</div>`;
+        }
+
+        newHtml += `<div class="flex flex-col text-left">
+            <span class="text-[15px] font-bold">${titleText}</span>
+            <span class="text-[12px] text-muted mt-0.5">${descText}</span>
+        </div>`;
+
+        newHtml += `<div class="ml-auto text-muted"><svg xmlns="http://www.w3.org/2000/svg" class="iconify iconify--mingcute" width="1em" height="1em" viewBox="0 0 24 24" style="font-size: 20px;"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.343 6.343L15 12l-5.657 5.657"></path></svg></div>`;
+
+        clone.innerHTML = newHtml;
+
+        const parent = item.parentNode;
+        if (!parent) return;
+        parent.insertBefore(clone, item.nextSibling);
+        item.setAttribute(HIDDEN_FLAG, 'category');
+    });
+}
+
+// ==========================================
+// 模块 4：输入增强（加后缀）
+// ==========================================
+const SUFFIX_ENABLED_KEY = 'pickcat_enabled';
+const SUFFIXES_KEY = 'pickcat_suffixes_v2';
+const RANDOM_KEY = 'pickcat_random';
+const MODE_KEY = 'pickcat_suffix_mode';
+const TOAST_ENABLED_KEY = 'pickcat_toast_enabled';
+
+let isSuffixEnabled = false; 
+let isConfigLoaded = false;  
+let isSuffixRandom = false;
+let isToastEnabled = true; 
+let suffixesList = [{ text: '喵', enabled: true }];
+let currentMode = 'line'; 
+let lastToastTime = 0; 
+
+function showToast(text) {
+    const now = Date.now();
+    if (now - lastToastTime < 10000) return;
+    lastToastTime = now;
+
+    let toast = document.getElementById('pickcat-toast');
+    if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'pickcat-toast';
+        toast.style.cssText = `position: fixed; bottom: 30px; right: 30px; z-index: 999999; background: linear-gradient(180deg, rgba(255,255,255,0.72), rgba(255,255,255,0.42)); color: #1f2937; padding: 12px 24px; border-radius: 999px; font-size: 14px; font-weight: 600; box-shadow: inset 0 1px 0 rgba(255,255,255,0.8), 0 12px 34px rgba(15,20,40,0.2); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255,255,255,0.55); pointer-events: none; transition: opacity 0.4s cubic-bezier(0.32,0.72,0,1), transform 0.5s cubic-bezier(0.34,1.56,0.64,1); opacity: 0; transform: translateY(24px) scale(0.92); font-family: -apple-system, system-ui, sans-serif;`;
+        document.body.appendChild(toast);
+    }
+    toast.textContent = text;
+    toast.offsetHeight; 
+    toast.style.opacity = '1';
+    toast.style.transform = 'translateY(0)';
+    clearTimeout(toast.hideTimer);
+    toast.hideTimer = setTimeout(() => { toast.style.opacity = '0'; toast.style.transform = 'translateY(24px) scale(0.92)'; }, 2500);
+}
+
+function initSuffixModule() {
+    function loadConfig() {
+        chrome.storage.local.get([SUFFIX_ENABLED_KEY, SUFFIXES_KEY, RANDOM_KEY, MODE_KEY, TOAST_ENABLED_KEY], (result) => {
+            isSuffixEnabled = result[SUFFIX_ENABLED_KEY] === true;
+            isSuffixRandom = result[RANDOM_KEY] === true;
+            isToastEnabled = result[TOAST_ENABLED_KEY] === true;
+            currentMode = result[MODE_KEY] || 'line';
+            if (Array.isArray(result[SUFFIXES_KEY])) suffixesList = result[SUFFIXES_KEY];
+            isConfigLoaded = true; 
+        });
+    }
+    loadConfig();
+    
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local') {
+            if (changes[SUFFIX_ENABLED_KEY]) isSuffixEnabled = changes[SUFFIX_ENABLED_KEY].newValue === true;
+            if (changes[TOAST_ENABLED_KEY]) isToastEnabled = changes[TOAST_ENABLED_KEY].newValue === true;
+            if (changes[SUFFIXES_KEY]) suffixesList = changes[SUFFIXES_KEY].newValue || [];
+            if (changes[RANDOM_KEY]) isSuffixRandom = changes[RANDOM_KEY].newValue === true;
+            if (changes[MODE_KEY]) currentMode = changes[MODE_KEY].newValue || 'line';
+        }
+    });
+
+    function getActiveSuffixes() { return suffixesList.filter(s => s.enabled).map(s => s.text); }
+    function getOneSuffix() {
+        const active = getActiveSuffixes();
+        if (active.length === 0) return '';
+        return isSuffixRandom ? active[Math.floor(Math.random() * active.length)] : active[0];
+    }
+    function endsWithAnySuffix(text) { return getActiveSuffixes().some(s => text.endsWith(s)); }
+    function setNativeValue(el, value) {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+    }
+    function isSearchPage() { return location.pathname.startsWith('/search'); }
+    function isSearchInput(el) {
+        if (el.tagName !== 'INPUT') return false;
+        if (el.type === 'search') return true;
+        const placeholder = (el.getAttribute('placeholder') || '').toLowerCase();
+        if (placeholder.includes('搜索') || placeholder.includes('search')) return true;
+        let parent = el.parentElement;
+        for (let i = 0; i < 3 && parent; i++) {
+            if ((parent.id + ' ' + parent.className).toLowerCase().includes('search')) return true;
+            parent = parent.parentElement;
+        }
+        return false;
+    }
+    function findEditable(node) {
+        let n = node;
+        while (n && n !== document.body) {
+            if (n.nodeType === 1) {
+                if (n.isContentEditable) return n;
+                if (n.tagName === 'TEXTAREA') return n;
+                if (n.tagName === 'INPUT' && /^(text|url|email)$/i.test(n.type)) {
+                    if (isSearchInput(n)) return null;
+                    return n;
+                }
+            }
+            n = n.parentNode;
+        }
+        return null;
+    }
+    function processText(text) {
+        if (!text) return text;
+        const suffix = getOneSuffix();
+        if (!suffix) return text;
+        if (currentMode === 'sentence') {
+            return text.replace(/([。！？；])/g, (match, p1, offset, string) => {
+                const before = string.slice(0, offset);
+                if (endsWithAnySuffix(before)) return match;
+                return suffix + match;
+            });
+        } else {
+            const lines = text.split('\n');
+            return lines.map(line => {
+                const trimmed = line.replace(/[\s\r]+$/, '');
+                if (!trimmed || endsWithAnySuffix(trimmed)) return line;
+                return trimmed + suffix + line.slice(trimmed.length);
+            }).join('\n');
+        }
+    }
+    function insertAtCursor(el) {
+        if (currentMode === 'sentence') return;
+        const suffix = getOneSuffix();
+        if (!suffix) return;
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+            const pos = el.selectionStart ?? el.value.length;
+            const before = el.value.slice(0, pos);
+            const currentLine = before.split('\n').pop() || '';
+            const trimmed = currentLine.replace(/[\s\r]+$/, '');
+            if (!trimmed || endsWithAnySuffix(trimmed)) return;
+            setNativeValue(el, before + suffix + el.value.slice(pos));
+            el.selectionStart = el.selectionEnd = pos + suffix.length;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        } else if (el.isContentEditable) {
+            const sel = window.getSelection();
+            if (!sel || !sel.rangeCount) return;
+            const range = sel.getRangeAt(0);
+            const container = range.startContainer;
+            const before = container.nodeType === 3 ? container.textContent.slice(0, range.startOffset) : '';
+            const trimmed = before.replace(/[\s\r]+$/, '');
+            if (!trimmed || endsWithAnySuffix(trimmed)) return;
+            const node = document.createTextNode(suffix);
+            try { range.insertNode(node); } catch (e) { return; }
+            range.setStartAfter(node);
+            range.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(range);
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: suffix }));
+        }
+    }
+    function ensureAllText(el) {
+        if (!el) return false;
+        let changed = false;
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+            const newText = processText(el.value);
+            if (newText !== el.value) {
+                setNativeValue(el, newText);
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                changed = true;
+            }
+        } else if (el.isContentEditable) {
+            const newText = processText(el.innerText);
+            if (newText !== el.innerText) {
+                el.innerText = newText;
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '' }));
+                changed = true;
+            }
+        }
+        return changed;
+    }
+    function doScanAndToast() {
+        const activeEditors = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).filter(el => el.offsetHeight > 0 && el.offsetWidth > 0);
+        let changed = false;
+        activeEditors.forEach(el => { if (ensureAllText(el)) changed = true; });
+        if (location.pathname.startsWith('/forum/editor')) {
+            document.querySelectorAll('input[type="text"]').forEach(el => {
+                if (!isSearchInput(el) && el.offsetHeight > 0 && el.offsetWidth > 0) {
+                    if (ensureAllText(el)) changed = true;
+                }
+            });
+        }
+        if (isToastEnabled) showToast('✅ 已全局扫描，自动加喵成功！');
+    }
+    document.addEventListener('keydown', (e) => {
+        if (!isConfigLoaded || !isSuffixEnabled || e.key !== 'Enter' || e.shiftKey || isSearchPage()) return;
+        const el = findEditable(e.target);
+        if (el) insertAtCursor(el);
+    }, true);
+    document.addEventListener('blur', (e) => {
+        if (!isConfigLoaded || !isSuffixEnabled || isSearchPage()) return;
+        const el = findEditable(e.target);
+        if (el) ensureAllText(el);
+    }, true);
+    document.addEventListener('click', (e) => {
+        if (!isConfigLoaded || !isSuffixEnabled || isSearchPage()) return;
+        let isPublishBtn = false;
+        const btn = e.target.closest('button, [type="submit"], [role="button"]');
+        if (btn) {
+            const btnText = (btn.textContent || '').trim();
+            if (/(发布|发送|回复|发表|提交)/.test(btnText) && btnText.length <= 10) isPublishBtn = true;
+        }
+        const isEditorPage = location.pathname.includes('/editor') || document.querySelector('textarea:focus, [contenteditable="true"]:focus');
+        const isInteractive = e.target.closest('button, a, input, textarea, [contenteditable="true"], [role="button"]');
+        if (isPublishBtn || (isEditorPage && !isInteractive)) doScanAndToast();
+    }, true);
+}
+
+// ==========================================
+// 模块 4.4：后退时清掉站点残留的全屏层
+// 站点从「创作 → 发帖」进编辑页时，会先挂一层全屏的占位 / 权限提示页
+// （一张纸加禁止符号那种）；用 Alt+← 退回上一页时，这层不会被卸载，
+// 一直 fixed 盖住整页。这里在 popstate 后做一次体检：把这类「盖满视口、
+// 不含任何输入控件」的站点层收掉，并解除 body 的滚动锁 / inert。
+// ==========================================
+const STALE_ATTR = 'data-pickcat-stale-hidden';
+const staleHidden = [];
+
+function isOurNode(el) {
+    if (!el || !el.closest) return false;
+    return !!el.closest('#pickcat-dock, #pickcat-settings-host, #pickcat-ws-toast, #pco-root');
+}
+
+function looksLikeOurClass(el) {
+    const cls = (el.getAttribute && el.getAttribute('class')) || '';
+    return /(^|\s)(pco|pcr|pcf|pch|pcs|pcc)-/.test(cls);
+}
+
+function restoreStaleLayers() {
+    while (staleHidden.length) {
+        const el = staleHidden.pop();
+        try {
+            if (el && el.isConnected) {
+                el.style.removeProperty('display');
+                el.removeAttribute(STALE_ATTR);
+            }
+        } catch (e) { /* 忽略 */ }
+    }
+}
+
+function hideStaleLayer(el) {
+    try {
+        el.setAttribute(STALE_ATTR, '1');
+        el.style.setProperty('display', 'none', 'important');
+        staleHidden.push(el);
+    } catch (e) { /* 忽略 */ }
+}
+
+/** 清掉「盖满视口、不是我们的、也没有输入控件」的残留层 */
+function sweepStaleLayers() {
+    if (!document.body) return;
+    // 编辑 / 创作路由上不清，免得把正在用的编辑器一起收掉
+    if (/(create|compose|editor|write|publish|draft)/i.test(location.pathname || '')) return;
+
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const cands = [];
+    document.querySelectorAll('body > *, body > * > *').forEach((el) => cands.push(el));
+
+    cands.forEach((el) => {
+        if (!el || el.nodeType !== 1) return;
+        if (el.hasAttribute(STALE_ATTR)) return;
+        if (isOurNode(el) || looksLikeOurClass(el)) return;
+        let st;
+        try { st = getComputedStyle(el); } catch (e) { return; }
+        if (st.position !== 'fixed' || st.display === 'none' || st.visibility === 'hidden') return;
+        if (st.pointerEvents === 'none') return;
+        const z = parseInt(st.zIndex, 10);
+        if (!(z >= 20)) return;
+        const r = el.getBoundingClientRect();
+        if (r.width < vw * 0.92 || r.height < vh * 0.92) return;
+        // 有输入控件的多半是编辑器 / 表单，别动
+        if (el.querySelector('textarea, input, select, [contenteditable="true"]')) return;
+        if (!el.textContent.trim() && !el.querySelector('img, svg, canvas')) return;
+        hideStaleLayer(el);
+    });
+
+    // 解除站点给整页上的滚动锁 / 禁用
+    const bodyOverflow = document.body.style.overflow;
+    const htmlOverflow = document.documentElement.style.overflow;
+    const stillCovered = Array.from(document.querySelectorAll('body > *, body > * > *')).some((el) => {
+        if (el.hasAttribute(STALE_ATTR) || isOurNode(el)) return false;
+        let st; try { st = getComputedStyle(el); } catch (e) { return false; }
+        if (st.position !== 'fixed' || st.display === 'none' || st.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= vw * 0.92 && r.height >= vh * 0.92;
+    });
+    if (!stillCovered) {
+        if (bodyOverflow === 'hidden') document.body.style.overflow = '';
+        if (htmlOverflow === 'hidden') document.documentElement.style.overflow = '';
+        document.querySelectorAll('#__nuxt[inert], #app[inert], #__nuxt[aria-hidden="true"], #app[aria-hidden="true"]').forEach((n) => {
+            n.removeAttribute('inert');
+            n.removeAttribute('aria-hidden');
+        });
+    }
+}
+
+function initStaleRouteGuard() {
+    window.addEventListener('popstate', () => {
+        restoreStaleLayers();
+        // 站点渲染是异步的：先紧跟着扫一次，再补两枪
+        setTimeout(sweepStaleLayers, 260);
+        setTimeout(sweepStaleLayers, 900);
+        setTimeout(sweepStaleLayers, 1800);
+    });
+}
+
+// ==========================================
+// 模块 4.45：干掉「创作 → 发帖」那个坏掉的过场动画
+// 站点点发帖时会先播一段页面过渡，动画内容是一张纸 + 禁止符号，
+// 播完还经常不收回，直接盖住整页。用户要求：只删这一处过渡，别的地方不动。
+// 做法：点到发帖类按钮时给 html 挂 1.8 秒的 no-anim 类，期间禁掉
+// transition / animation / View Transitions，页面直接跳到编辑页。
+// ==========================================
+const NO_ROUTE_ANIM_CLASS = 'pickcat-no-route-anim';
+const NO_ROUTE_ANIM_STYLE_ID = 'pickcat-no-route-anim-style';
+const PUBLISH_ITEM_RE = /(发帖|发布帖子|写帖子|发作品|发布作品|开始创作)/;
+// 只对「就是发帖按钮」的精确文案做整页跳转，避免误伤标题里带「发帖」字样的普通链接
+const PUBLISH_EXACT_RE = /^(发帖|发帖子|发布帖子|写帖子|发作品|发布作品|开始创作)$/;
+const EDITOR_PATH = '/forum/editor';
+let noRouteAnimTimer = 0;
+
+function ensureNoRouteAnimStyle() {
+    if (document.getElementById(NO_ROUTE_ANIM_STYLE_ID)) return;
+    const st = document.createElement('style');
+    st.id = NO_ROUTE_ANIM_STYLE_ID;
+    st.textContent = `
+        html.${NO_ROUTE_ANIM_CLASS} *,
+        html.${NO_ROUTE_ANIM_CLASS} *::before,
+        html.${NO_ROUTE_ANIM_CLASS} *::after {
+            transition: none !important;
+            animation: none !important;
+        }
+        html.${NO_ROUTE_ANIM_CLASS}::view-transition-group(*),
+        html.${NO_ROUTE_ANIM_CLASS}::view-transition-old(root),
+        html.${NO_ROUTE_ANIM_CLASS}::view-transition-new(root) {
+            animation: none !important;
+        }
+    `;
+    (document.head || document.documentElement).appendChild(st);
+}
+
+/** 这一跳不要动画 */
+function skipRouteAnimationForAWhile() {
+    ensureNoRouteAnimStyle();
+    const de = document.documentElement;
+    de.classList.add(NO_ROUTE_ANIM_CLASS);
+    clearTimeout(noRouteAnimTimer);
+    noRouteAnimTimer = setTimeout(() => de.classList.remove(NO_ROUTE_ANIM_CLASS), 1800);
+}
+
+function initNoRouteAnimForPublish() {
+    ensureNoRouteAnimStyle();
+    document.addEventListener('click', (e) => {
+        const t = e.target;
+        if (!t || !t.closest) return;
+        const el = t.closest('a, button, [role="menuitem"], [role="button"], [role="option"], li, div');
+        if (!el) return;
+        if (el.closest('#pickcat-settings-root, #pickcat-settings-host, #pickcat-dock')) return;
+        // 已经在编辑页里：这里的「发布 / 发布帖子」是提交按钮，绝不能当成入口劫持，
+        // 否则一点发布就整页跳到空白编辑器，草稿直接丢（表现为「发不了帖」）
+        if (location.pathname === EDITOR_PATH || location.pathname.indexOf(EDITOR_PATH + '/') === 0) return;
+        if (t.closest('form button[type="submit"], [role="dialog"] button, [role="dialog"] [role="button"]')) return;
+
+        const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!text || text.length > 12) return;
+        if (!PUBLISH_ITEM_RE.test(text)) return;
+
+        // 关键：不走站点的 SPA 过场（那段纸 + 禁止符号的动画就是在这里坏的），
+        // 改成真正的整页跳转，浏览器直接加载编辑页，没有过渡、也没有残留层。
+        const interactive = el.closest('a[href], button, [role="menuitem"], [role="button"]');
+        if (interactive && PUBLISH_EXACT_RE.test(text)) {
+            const anchor = el.closest('a[href]');
+            const href = (anchor && anchor.getAttribute('href')) || (location.origin + EDITOR_PATH + '?type=create');
+            if (/\/forum\/editor/.test(href)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+                try { location.assign(href); } catch (err) { /* 跳转失败就退回旧逻辑 */ skipRouteAnimationForAWhile(); }
+                return;
+            }
+        }
+        skipRouteAnimationForAWhile();
+    }, true);
+}
+
+// ==========================================
+// 模块 4.5：右侧 Dock 栏
+// 站点头栏（header）里除 Logo、导航和搜索框以外的按钮，全部搬进右侧一条
+// 竖排玻璃 Dock。做法是「移动真实节点」而不是克隆：菜单弹层会自动跟着
+// 触发器定位，站点的点击逻辑也不用重写。站点是 Nuxt/Vue，头栏重渲染时
+// 用 MutationObserver 把新生成的按钮重新收进 Dock。
+// ==========================================
+const DOCK_ID = 'pickcat-dock';
+const DOCK_STYLE_ID = 'pickcat-dock-style';
+const DOCK_KEY = 'pickcatDockEnabled';
+const DOCK_STORE_ATTR = 'data-pickcat-dock';
+const DOCK_MIN_WIDTH = 1024;
+const DOCK_POS_KEY = 'pickcatDockPos';
+const DOCK_POSITIONS = ['right', 'left', 'top', 'bottom'];
+let dockPos = 'right';   // 当前 Dock 停靠方向：right / left / top / bottom
+
+let dockOn = false;
+let dockObserver = null;
+let dockTimer = 0;
+let dockBusy = false;
+let dockOrigins = new Map();   // 节点 → { parent, next }
+let dockChurn = { count: 0, at: 0 };  // 站点疯狂重建头栏时的熔断计数
+
+function injectDockStyle() {
+    if (document.getElementById(DOCK_STYLE_ID)) return;
+    const st = document.createElement('style');
+    st.id = DOCK_STYLE_ID;
+    st.textContent = `
+        #${DOCK_ID} {
+            position: fixed; right: 14px; top: 50%; transform: translateY(-50%);
+            /* 账号菜单这类弹层有的挂在 header（z-40）里，有的直接 teleport 到 body
+               且层级不高。Dock 压到 10：普通内容仍在下面，弹层基本都能盖住它；
+               再配合 JS 的「弹层打开时淡出」兜底 */
+            z-index: 10; pointer-events: auto;
+            transition: opacity .12s ease;
+            font-family: inherit;
+        }
+        #${DOCK_ID} .pickcat-dock-shell {
+            display: flex; flex-direction: column; align-items: center; gap: 8px;
+            padding: 10px 8px; border-radius: 26px;
+            background:
+                linear-gradient(165deg, rgba(255,255,255,.9), rgba(255,255,255,.56)) padding-box,
+                linear-gradient(165deg, rgba(255,255,255,.95), rgba(190,205,255,.45) 55%, rgba(255,214,214,.55)) border-box;
+            border: 1px solid transparent;
+            box-shadow: inset 0 1px 0 rgba(255,255,255,.98), inset 0 -12px 26px rgba(120,140,200,.08),
+                        0 22px 60px rgba(15,20,40,.18), 0 4px 14px rgba(15,20,40,.08);
+            backdrop-filter: blur(30px) saturate(185%); -webkit-backdrop-filter: blur(30px) saturate(185%);
+            max-height: calc(100vh - 32px); overflow: visible;
+            transition: box-shadow .3s ease, transform .3s ease;
+        }
+        #${DOCK_ID} .pickcat-dock-shell:hover {
+            box-shadow: inset 0 1px 0 rgba(255,255,255,.95), 0 24px 60px rgba(15,20,40,.22), 0 2px 8px rgba(15,20,40,.08);
+        }
+        html.dark #${DOCK_ID} .pickcat-dock-shell {
+            background: linear-gradient(160deg, rgba(24,28,40,.78), rgba(16,20,30,.55));
+            border-color: rgba(255,255,255,.12);
+            box-shadow: inset 0 1px 0 rgba(255,255,255,.14), 0 18px 46px rgba(0,0,0,.45);
+        }
+        #${DOCK_ID} .pickcat-dock-group { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+        #${DOCK_ID} .pickcat-dock-sep {
+            width: 26px; height: 1px; flex: none;
+            background: rgba(15,20,40,.12);
+        }
+        html.dark #${DOCK_ID} .pickcat-dock-sep { background: rgba(255,255,255,.14); }
+
+        /* 站点原生按钮：保留原样式，只把尺寸收成 Dock 尺寸 */
+        #${DOCK_ID} .pickcat-dock-group > *[${DOCK_STORE_ATTR}] {
+            flex: none !important;
+            width: 46px !important; min-width: 46px !important; max-width: 46px !important; height: 44px !important;
+            padding: 0 !important; margin: 0 !important;
+            border-radius: 15px !important;
+            display: inline-flex !important; align-items: center !important; justify-content: center !important;
+            gap: 6px !important;
+            font-size: 12.5px !important; line-height: 1 !important; letter-spacing: 0 !important;
+            white-space: nowrap !important; overflow: visible !important;
+            transition: transform .22s cubic-bezier(.34,1.56,.64,1), background-color .18s ease, box-shadow .18s ease !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > *[${DOCK_STORE_ATTR}]:hover {
+            transform: translateY(-1px) scale(1.06);
+        }
+        /* 登录这类无底色的文字按钮，加一圈细描边，避免在玻璃上看不见 */
+        #${DOCK_ID} .pickcat-dock-group > a[${DOCK_STORE_ATTR}] {
+            box-shadow: inset 0 0 0 1px rgba(15,20,40,.1);
+        }
+        html.dark #${DOCK_ID} .pickcat-dock-group > a[${DOCK_STORE_ATTR}] {
+            box-shadow: inset 0 0 0 1px rgba(255,255,255,.16);
+        }
+        #${DOCK_ID} .pickcat-dock-group > *[${DOCK_STORE_ATTR}] svg {
+            width: 20px !important; height: 20px !important; font-size: 20px !important;
+        }
+        /* 暗色下统一文字/图标颜色，避免站点按钮在玻璃上发黑 */
+        html.dark #${DOCK_ID} .pickcat-dock-group > *[${DOCK_STORE_ATTR}] { color: rgba(255,255,255,.9) !important; }
+        /* 暗色下普通文字链接去掉白底（注册这类实心主按钮保留自己的红色） */
+        html.dark #${DOCK_ID} .pickcat-dock-group > a[${DOCK_STORE_ATTR}]:not([class*="bg-primary"]) {
+            background: transparent !important;
+        }
+
+        /* 头像 / 品牌图标别把 Dock 顶变形 */
+        #${DOCK_ID} .pickcat-dock-group > *[${DOCK_STORE_ATTR}] img {
+            max-width: 26px !important; max-height: 26px !important;
+            width: auto !important; height: auto !important;
+            object-fit: contain !important; border-radius: 6px;
+        }
+        /* 头像：按钮本身收成 44×44 正圆，里面的头像图撑满并居中，别留偏心的内边距 */
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label*="账号"] {
+            width: 44px !important; min-width: 44px !important; max-width: 44px !important;
+            height: 44px !important; min-height: 44px !important; max-height: 44px !important;
+            padding: 0 !important; margin: 0 !important;
+            display: flex !important; align-items: center !important; justify-content: center !important;
+            overflow: hidden !important; border-radius: 50% !important;
+        }
+        /* 站点头像一般是 button > div(环) > img，三层都给满尺寸，避免 26px 小图浮在大圆里 */
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label*="账号"] > div,
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label*="账号"] > span {
+            width: 100% !important; height: 100% !important;
+            min-width: 0 !important; min-height: 0 !important;
+            margin: 0 !important; padding: 0 !important;
+            display: flex !important; align-items: center !important; justify-content: center !important;
+            border: 0 !important; border-radius: 50% !important;
+            background: transparent !important; box-shadow: none !important;
+            overflow: hidden !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label*="账号"] img {
+            width: 100% !important; height: 100% !important;
+            max-width: none !important; max-height: none !important;
+            margin: 0 !important; padding: 0 !important;
+            object-fit: cover !important; object-position: center !important;
+            border: 0 !important; border-radius: 50% !important;
+            display: block !important;
+        }
+        /* 「创作」在 Dock 里收成一枚圆形加号，省出纵向空间 */
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label="创作"] {
+            width: 44px !important; min-width: 44px !important; max-width: 44px !important;
+            height: 44px !important; padding: 0 !important; font-size: 0 !important;
+            border-radius: 50% !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label="创作"] {
+            background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 5.5v13M5.5 12h13' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E") !important;
+            background-repeat: no-repeat !important;
+            background-position: center center !important;
+            background-size: 22px 22px !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label="创作"]::before { content: none !important; }
+        #${DOCK_ID} .pickcat-dock-group > *[data-dock-label="创作"] svg { display: none !important; }
+        /* 搜索框：常态 44×44 只露一枚居中的放大镜，悬停或聚焦时向左展开 */
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search] {
+            position: relative !important;
+            display: block !important;
+            width: 44px !important; min-width: 44px !important; height: 44px !important;
+            flex: none !important; margin: 0 !important; padding: 0 !important;
+            z-index: 2;
+        }
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search] > div {
+            position: absolute !important; right: 0 !important; top: 0 !important; left: auto !important;
+            width: 44px !important; height: 44px !important; min-width: 0 !important;
+            padding: 0 !important; overflow: hidden !important;
+            border-radius: 15px !important;
+            background-color: rgba(15,20,40,.055) !important;
+            background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24'%3E%3Cg fill='none' stroke='%236b7280' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M20 20l-4.2-4.2'/%3E%3C/g%3E%3C/svg%3E") !important;
+            background-repeat: no-repeat !important;
+            background-position: center center !important;
+            background-size: 18px 18px !important;
+            box-shadow: inset 0 0 0 1px rgba(15,20,40,.08) !important;
+            transition: width .26s cubic-bezier(.4,0,.2,1), background-color .2s ease, box-shadow .2s ease !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:hover > div,
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:focus-within > div {
+            width: 252px !important;
+            background-color: #fff !important;
+            background-position: 15px center !important;
+            box-shadow: 0 14px 36px rgba(15,20,40,.18), inset 0 0 0 1px rgba(15,20,40,.08) !important;
+        }
+        /* 站点自带的放大镜会和居中的背景图标打架，隐藏 */
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search] > div > *:not(input) {
+            display: none !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search] input {
+            width: 100% !important; height: 44px !important;
+            background: transparent !important; border-radius: 15px !important;
+            font-size: 13px !important; color: transparent !important;
+            padding-left: 38px !important; padding-right: 10px !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:hover input,
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:focus-within input {
+            color: var(--ui-text-highlighted, #18181b) !important;
+        }
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search] input::placeholder { color: transparent !important; }
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:hover input::placeholder,
+        #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:focus-within input::placeholder {
+            color: var(--ui-text-dimmed, #9ca3af) !important;
+        }
+        html.dark #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search] > div {
+            background-color: rgba(255,255,255,.1) !important;
+            background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24'%3E%3Cg fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M20 20l-4.2-4.2'/%3E%3C/g%3E%3C/svg%3E") !important;
+            box-shadow: inset 0 0 0 1px rgba(255,255,255,.14) !important;
+        }
+        html.dark #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:hover > div,
+        html.dark #${DOCK_ID} .pickcat-dock-group > form[data-pickcat-search]:focus-within > div {
+            background-color: #26272b !important;
+            box-shadow: 0 14px 36px rgba(0,0,0,.5), inset 0 0 0 1px rgba(255,255,255,.14) !important;
+        }
+        /* 搜索框自己就是展开态，不再弹标签 */
+        #${DOCK_ID} [data-pickcat-search]:hover::after { content: none !important; }
+
+        /* 通知角标之类的绝对定位小点，收进 Dock 后别乱跑 */
+        #${DOCK_ID} .pickcat-dock-group > *[${DOCK_STORE_ATTR}] > span[class*="absolute"] {
+            top: 2px !important; right: 2px !important;
+        }
+
+        /* 自己加的「设置 / 工坊」按钮 */
+        #${DOCK_ID} .pickcat-dock-btn {
+            width: 46px; height: 44px; flex: none;
+            display: inline-flex; align-items: center; justify-content: center;
+            border: none; border-radius: 15px; padding: 0;
+            background: transparent; color: inherit; cursor: pointer;
+            transition: transform .22s cubic-bezier(.34,1.56,.64,1), background-color .18s ease;
+        }
+        #${DOCK_ID} .pickcat-dock-btn:hover { transform: translateY(-1px) scale(1.06); background: rgba(15,20,40,.08); }
+        html.dark #${DOCK_ID} .pickcat-dock-btn:hover { background: rgba(255,255,255,.12); }
+        #${DOCK_ID} .pickcat-dock-btn svg { width: 21px; height: 21px; fill: currentColor; opacity: .82; }
+
+        /* 站点自带的「返回顶部」交给 Dock：原生按钮隐藏，Dock 里放一枚随滚动出现的箭头 */
+        html.pickcat-dock-on button[aria-label="返回顶部"],
+        html.pickcat-dock-on button[title="返回顶部"] { display: none !important; }
+        #${DOCK_ID} .pickcat-dock-top { display: none; }
+        #${DOCK_ID} .pickcat-dock-top.is-on { display: inline-flex; }
+
+        /* 悬停标签 */
+        #${DOCK_ID} [data-dock-label] { position: relative; }
+        #${DOCK_ID} [data-dock-label]:hover::after {
+            content: attr(data-dock-label);
+            position: absolute; right: calc(100% + 12px); top: 50%;
+            transform: translateY(-50%) translateX(4px);
+            padding: 5px 10px; border-radius: 9px;
+            background: rgba(15,20,40,.86); color: #fff;
+            font-size: 12px; line-height: 1.2; white-space: nowrap;
+            letter-spacing: .01em; pointer-events: none;
+            opacity: 0; animation: pickcat-dock-tip .18s ease .28s forwards;
+            box-shadow: 0 8px 22px rgba(15,20,40,.28);
+        }
+        @keyframes pickcat-dock-tip { to { opacity: 1; transform: translateY(-50%) translateX(0); } }
+
+        /* ---------- Dock 四向停靠 ---------- */
+        #${DOCK_ID}[data-dock-pos="left"] { right: auto !important; left: 14px; }
+        #${DOCK_ID}[data-dock-pos="top"],
+        #${DOCK_ID}[data-dock-pos="bottom"] {
+            right: auto !important; top: auto;
+            left: 50%; transform: translateX(-50%);
+        }
+        #${DOCK_ID}[data-dock-pos="top"] { top: 72px; bottom: auto; }
+        #${DOCK_ID}[data-dock-pos="bottom"] { bottom: 14px; top: auto; }
+        #${DOCK_ID}[data-dock-pos="top"] .pickcat-dock-shell,
+        #${DOCK_ID}[data-dock-pos="bottom"] .pickcat-dock-shell {
+            flex-direction: row; padding: 8px 10px; border-radius: 22px;
+            max-height: none; max-width: calc(100vw - 28px);
+        }
+        #${DOCK_ID}[data-dock-pos="top"] .pickcat-dock-group,
+        #${DOCK_ID}[data-dock-pos="bottom"] .pickcat-dock-group { flex-direction: row; }
+        #${DOCK_ID}[data-dock-pos="top"] .pickcat-dock-sep,
+        #${DOCK_ID}[data-dock-pos="bottom"] .pickcat-dock-sep { width: 1px; height: 24px; }
+        /* 左 / 上 / 下时，悬停标签换个方向，别飞出屏幕 */
+        #${DOCK_ID}[data-dock-pos="left"] [data-dock-label]:hover::after {
+            right: auto; left: calc(100% + 12px);
+            transform: translateY(-50%);
+        }
+        #${DOCK_ID}[data-dock-pos="top"] [data-dock-label]:hover::after {
+            right: auto; top: calc(100% + 10px); left: 50%;
+            transform: translateX(-50%); animation: none; opacity: 1;
+        }
+        #${DOCK_ID}[data-dock-pos="bottom"] [data-dock-label]:hover::after {
+            right: auto; top: auto; bottom: calc(100% + 10px); left: 50%;
+            transform: translateX(-50%); animation: none; opacity: 1;
+        }
+        /* 左置时搜索向左展开会出屏，改成向右展开 */
+        #${DOCK_ID}[data-dock-pos="left"] .pickcat-dock-group > form[data-pickcat-search] > div {
+            right: auto !important; left: 0 !important;
+        }
+        @media (max-width: 1180px) {
+            #${DOCK_ID} { right: 8px; transform: translateY(-50%) scale(.94); }
+        }
+        /* 窄屏时给 Dock 让出一条走廊，别压住右侧栏 */
+        @media (max-width: 1439px) {
+            #${DOCK_ID} { --pickcat-dock-max-right: 6px; }
+        }
+        /* 搜索框已经进了 Dock，站点顶栏那个「搜索」按钮就不需要了 */
+        html.pickcat-dock-on header[role="banner"] .pcs-searchtab { display: none !important; }
+        @media (max-width: ${DOCK_MIN_WIDTH - 1}px) {
+            #${DOCK_ID} { display: none !important; }
+        }
+    `;
+    (document.head || document.documentElement).appendChild(st);
+}
+
+function dockHeader() {
+    const headers = Array.from(document.querySelectorAll('header[role="banner"], header'));
+    for (const h of headers) {
+        if (h.closest('#' + DOCK_ID)) continue;
+        if (h.offsetParent === null && getComputedStyle(h).position !== 'fixed') continue;
+        return h;
+    }
+    return null;
+}
+
+/** 头栏里“右侧动作区”：一般是 header 下带 ml-auto 的那层 */
+function dockActionArea(header) {
+    if (!header) return null;
+    const own = header.querySelector('div.ml-auto');
+    if (own) return own;
+    // 兜底：从头像触发器往上找到 header 的直接子节点
+    const avatar = header.querySelector('[aria-label="打开账号菜单"], [aria-label*="账号"], [aria-label*="头像"]');
+    if (avatar) {
+        let node = avatar;
+        while (node.parentElement && node.parentElement !== header) node = node.parentElement;
+        return node;
+    }
+    // 再兜底：header 里最后一个 div
+    const divs = Array.from(header.children).filter((el) => el.tagName === 'DIV');
+    return divs[divs.length - 1] || null;
+}
+
+function dockLabelOf(el) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    if (/^打开.*菜单$/.test(aria)) return '账号';
+    if (aria) return aria;
+    const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (text && text.length <= 6) return text;
+    const title = (el.getAttribute('title') || '').trim();
+    return title || '';
+}
+
+function isDockableControl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    // 搜索表单允许整块进 Dock；其它表单里的控件仍然不搬
+    if (el.tagName === 'FORM') return el.matches('form[role="search"]');
+    if (el.closest('form')) return false;
+    if (el.matches('input, select, textarea, [role="searchbox"]')) return false;
+    if (el.hasAttribute(DOCK_STORE_ATTR)) return false;
+    if (el.id === DOCK_ID || el.closest('#' + DOCK_ID)) return false;
+    // 本扩展自己注入的节点（pcs-* 等）不搬，避免 Dock 里出现自家控件。
+    // 注意：只认元素自身的 class 前缀，不能用祖先子串匹配——html 上挂着 pcs-home-search
+    if ((el.getAttribute('class') || '').split(/\s+/).some((c) => c.startsWith('pcs-'))) return false;
+    if (el.closest('#pickcat-settings-host, #pickcat-dock')) return false;
+    // 按钮 / 角色按钮 / 头像，以及登录、注册这类动作链接
+    const clickable = el.matches('button, [role="button"], [aria-haspopup], [aria-label="打开账号菜单"]');
+    const linkBtn = el.tagName === 'A' && (el.getAttribute('role') === 'button' || el.hasAttribute('href'));
+    if (!clickable && !linkBtn) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden') return false;
+    return true;
+}
+
+function restoreDockItems() {
+    dockOrigins.forEach((origin, node) => {
+        try {
+            if (origin.parent && origin.parent.isConnected) {
+                if (origin.next && origin.next.parentElement === origin.parent) {
+                    origin.parent.insertBefore(node, origin.next);
+                } else {
+                    origin.parent.appendChild(node);
+                }
+            }
+            node.removeAttribute(DOCK_STORE_ATTR);
+            node.removeAttribute('data-dock-label');
+        } catch (e) { /* 站点结构已变，忽略 */ }
+    });
+    dockOrigins.clear();
+}
+
+function buildOwnDockButtons(group) {
+    group.innerHTML = '';
+    const settings = document.createElement('button');
+    settings.type = 'button';
+    settings.className = 'pickcat-dock-btn';
+    settings.setAttribute('data-dock-label', 'PICKCAT Plus Pro Max 设置');
+    settings.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M9.89 4.39 L10.46 1.71 L13.54 1.71 L14.11 4.39 L15.89 5.12 L18.19 3.64 L20.36 5.81 L18.88 8.11 L19.61 9.89 L22.29 10.46 L22.29 13.54 L19.61 14.11 L18.88 15.89 L20.36 18.19 L18.19 20.36 L15.89 18.88 L14.11 19.61 L13.54 22.29 L10.46 22.29 L9.89 19.61 L8.11 18.88 L5.81 20.36 L3.64 18.19 L5.12 15.89 L4.39 14.11 L1.71 13.54 L1.71 10.46 L4.39 9.89 L5.12 8.11 L3.64 5.81 L5.81 3.64 L8.11 5.12 Z M12 8.9a3.1 3.1 0 1 0 0 6.2 3.1 3.1 0 0 0 0-6.2Z"/></svg>';
+    settings.addEventListener('click', (e) => {
+        e.preventDefault();
+        openSettingsPage();
+    });
+
+    const workshop = document.createElement('button');
+    workshop.type = 'button';
+    workshop.className = 'pickcat-dock-btn';
+    workshop.setAttribute('data-dock-label', '创意工坊');
+    workshop.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5C13 2.12 11.88 1 10.5 1S8 2.12 8 3.5V5H4c-1.1 0-2 .9-2 2v3.8h1.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7s2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5c1.38 0 2.5-1.12 2.5-2.5S21.88 11 20.5 11z"/></svg>';
+    workshop.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (panelOpenWorkshop) panelOpenWorkshop();
+    });
+
+    const topBtn = document.createElement('button');
+    topBtn.type = 'button';
+    topBtn.id = 'pickcat-dock-top';
+    topBtn.className = 'pickcat-dock-btn pickcat-dock-top';
+    topBtn.setAttribute('data-dock-label', '回到顶部');
+    topBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4.4 5.3 11.1a1.45 1.45 0 0 0 2.05 2.05L11 9.5V19a1 1 0 1 0 2 0V9.5l3.65 3.65A1.45 1.45 0 0 0 18.7 11.1Z"/></svg>';
+    topBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        // 优先点站点原按钮，让它自己处理（虚拟列表 / 内层滚动容器都对）
+        const native = document.querySelector('button[aria-label="返回顶部"], button[title="返回顶部"]');
+        if (native && native.isConnected) { native.click(); return; }
+        const el = dockScrollEl();
+        try {
+            if (el) el.scrollTo({ top: 0, behavior: 'smooth' });
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        } catch (err) {
+            if (el) el.scrollTop = 0;
+            window.scrollTo(0, 0);
+        }
+    });
+
+    group.appendChild(settings);
+    group.appendChild(workshop);
+    group.appendChild(topBtn);
+}
+
+/** 站点把滚动放在内层容器（.v3-scroll-body）里，window 永远不滚：优先找它，找不到再挑滚动量最大的容器 */
+let dockScrollCache = null;
+let dockScrollScanAt = 0;
+function dockScrollEl() {
+    const known = document.querySelector('.v3-scroll-body');
+    if (known && known.scrollHeight > known.clientHeight + 40) return known;
+    if (dockScrollCache && dockScrollCache.isConnected && dockScrollCache.scrollHeight > dockScrollCache.clientHeight + 40) return dockScrollCache;
+    const now = Date.now();
+    if (now - dockScrollScanAt < 800) return dockScrollCache;
+    dockScrollScanAt = now;
+    let best = null;
+    let bestDelta = 40;
+    document.querySelectorAll('div, main, section').forEach((el) => {
+        const cs = getComputedStyle(el);
+        if (cs.overflowY !== 'auto' && cs.overflowY !== 'scroll') return;
+        const d = el.scrollHeight - el.clientHeight;
+        if (d > bestDelta) { bestDelta = d; best = el; }
+    });
+    dockScrollCache = best;
+    return best;
+}
+
+/** 滚动过一屏才把「回到顶部」露出来；SPA 换页时靠 syncDock 的变更回调一起刷新 */
+let dockTopTick = 0;
+function updateDockTop() {
+    const btn = document.getElementById('pickcat-dock-top');
+    if (!btn) return;
+    const el = dockScrollEl();
+    const y = Math.max((el && el.scrollTop) || 0, window.scrollY || 0);
+    btn.classList.toggle('is-on', y > 300);
+}
+
+function bindDockTopWatcher() {
+    if (bindDockTopWatcher.bound) return;
+    bindDockTopWatcher.bound = true;
+    const onScroll = () => {
+        if (dockTopTick) return;
+        dockTopTick = requestAnimationFrame(() => { dockTopTick = 0; updateDockTop(); });
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    document.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll, { passive: true });
+}
+
+let dockPadBase = null;   // 站点内容区原本的 padding-right，摆位时先还原再算
+let dockPosTimer = null;  // 周期性校正 Dock 位置（懒加载内容会让右边界变化）
+
+function dockMainEl() {
+    return document.querySelector('main') || document.querySelector('[role="main"]');
+}
+
+function resetDockPadding() {
+    const m = dockMainEl();
+    if (!m) return;
+    if (dockPadBase === null) {
+        dockPadBase = {
+            pr: m.style.paddingRight || '',
+            pl: m.style.paddingLeft || '',
+            pt: m.style.paddingTop || '',
+            pb: m.style.paddingBottom || ''
+        };
+    }
+    m.style.paddingRight = dockPadBase.pr;
+    m.style.paddingLeft = dockPadBase.pl;
+    m.style.paddingTop = dockPadBase.pt;
+    m.style.paddingBottom = dockPadBase.pb;
+}
+
+/** 内容区最右边一列卡片的右边界（避开全屏铺满的 hero/背景层） */
+function dockContentRight() {
+    const roots = [document.querySelector('main'), document.querySelector('[role="main"]')].filter(Boolean);
+    let max = 0;
+    const scan = (root) => {
+        Array.from(root.children).forEach((el) => {
+            const cs = getComputedStyle(el);
+            if (cs.position === 'fixed') return;
+            const r = el.getBoundingClientRect();
+            if (r.width < 140 || r.height < 60) return;
+            if (r.right > max) max = r.right;
+        });
+    };
+    roots.forEach(scan);
+    if (!roots.length) {
+        const nuxt = document.getElementById('__nuxt');
+        if (nuxt && nuxt.firstElementChild) scan(nuxt.firstElementChild);
+    }
+    return max;
+}
+
+/** 内容区最左边一列卡片的左边界，供左置 Dock 判断要不要让走廊 */
+function dockContentLeft() {
+    const roots = [document.querySelector('main'), document.querySelector('[role="main"]')].filter(Boolean);
+    let min = Infinity;
+    const scan = (root) => {
+        Array.from(root.children).forEach((el) => {
+            const cs = getComputedStyle(el);
+            if (cs.position === 'fixed') return;
+            const r = el.getBoundingClientRect();
+            if (r.width < 140 || r.height < 60) return;
+            if (r.left < min) min = r.left;
+        });
+    };
+    roots.forEach(scan);
+    if (!roots.length) {
+        const nuxt = document.getElementById('__nuxt');
+        if (nuxt && nuxt.firstElementChild) scan(nuxt.firstElementChild);
+    }
+    return min === Infinity ? null : min;
+}
+
+/** Dock 按设置停靠：右 / 左 / 上 / 下；内容真的铺到边上时才让走廊 */
+function positionDock(dock) {
+    if (!dock) return;
+    // 固定定位的可用宽高要去掉滚动条，否则会算偏十几像素
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const w = dock.offsetWidth || 64;
+    const h = dock.offsetHeight || 64;
+    const edge = vw < 1440 ? 6 : 14;
+    const m = dockMainEl();
+    resetDockPadding();
+
+    dock.dataset.dockPos = dockPos;
+    document.documentElement.dataset.pickcatDockPos = dockPos;
+    dock.style.right = '';
+    dock.style.left = '';
+    dock.style.top = '';
+    dock.style.bottom = '';
+    dock.style.transform = '';
+
+    if (dockPos === 'right' || dockPos === 'left') {
+        dock.style.top = '50%';
+        dock.style.transform = 'translateY(-50%)';
+        if (dockPos === 'right') {
+            dock.style.right = edge + 'px';
+            const contentRight = dockContentRight();
+            if (contentRight && m && contentRight > vw - edge - w - 12) {
+                const base = parseFloat(getComputedStyle(m).paddingRight) || 0;
+                m.style.setProperty('padding-right', (base + contentRight - (vw - edge - w - 12)) + 'px', 'important');
+            }
+        } else {
+            dock.style.left = edge + 'px';
+            const contentLeft = dockContentLeft();
+            if (contentLeft !== null && m && contentLeft < edge + w + 12) {
+                const base = parseFloat(getComputedStyle(m).paddingLeft) || 0;
+                m.style.setProperty('padding-left', (base + (edge + w + 12) - contentLeft) + 'px', 'important');
+            }
+        }
+        return;
+    }
+
+    // 上 / 下：横排
+    dock.style.left = '50%';
+    dock.style.transform = 'translateX(-50%)';
+    if (dockPos === 'top') {
+        const header = dockHeader();
+        const below = header ? header.getBoundingClientRect().bottom + 8 : 8;
+        dock.style.top = Math.max(8, Math.min(Math.round(below), vh - h - 8)) + 'px';
+        if (m) {
+            const base = parseFloat(getComputedStyle(m).paddingTop) || 0;
+            m.style.setProperty('padding-top', (base + h + 14) + 'px', 'important');
+        }
+    } else {
+        dock.style.bottom = edge + 'px';
+        if (m) {
+            const base = parseFloat(getComputedStyle(m).paddingBottom) || 0;
+            m.style.setProperty('padding-bottom', (base + h + 14) + 'px', 'important');
+        }
+    }
+}
+
+let dockNudgeMap = new Map();   // 被左移的站点弹层 → 原始 translate
+let dockNudgeTimer = null;
+
+function restoreNudged() {
+    dockNudgeMap.forEach((old, el) => {
+        try {
+            if (old) el.style.setProperty('translate', old);
+            else el.style.removeProperty('translate');
+        } catch (e) { /* 忽略 */ }
+    });
+    dockNudgeMap.clear();
+}
+
+/**
+ * 站点弹层（账号菜单、通知浮层）如果压在 Dock 身上，直接把它整块往左挪，
+ * 而不是去调层级或者把 Dock 淡出——后者会一开一关反复闪。
+ * 用独立的 translate 属性挪位置，不会破坏站点自己写在 transform 上的定位。
+ */
+function nudgePopovers(dock) {
+    if (!dock || !dock.isConnected) return;
+    const dr = dock.getBoundingClientRect();
+    if (!dr.width) return;
+    const vertical = dockPos === 'top' || dockPos === 'bottom';
+    const dist = Math.round((vertical ? dr.height : dr.width) + 14);
+    const nudge = dockPos === 'right' ? '-' + dist + 'px 0'
+        : dockPos === 'left' ? dist + 'px 0'
+        : dockPos === 'top' ? '0 ' + dist + 'px'
+        : '0 -' + dist + 'px';
+
+    const cands = new Set();
+    document.querySelectorAll('[role="menu"], [role="listbox"], [data-popper-placement], [data-headlessui-state="open"]').forEach((el) => cands.add(el));
+
+    // 账号菜单未必带 role，用「退出登录」这行文字兜底，往上找定位容器
+    try {
+        const xp = document.evaluate("//*[contains(text(),'退出登录') or contains(text(),'个人中心')]", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        for (let i = 0; i < xp.snapshotLength; i += 1) {
+            let n = xp.snapshotItem(i);
+            while (n && n !== document.body) {
+                const cs = getComputedStyle(n);
+                const r = n.getBoundingClientRect();
+                if ((cs.position === 'fixed' || cs.position === 'absolute') && r.height > 80 && r.width > 120) { cands.add(n); break; }
+                n = n.parentElement;
+            }
+        }
+    } catch (e) { /* 忽略 */ }
+
+    cands.forEach((el) => {
+        if (!el.isConnected || el.closest('#' + DOCK_ID)) return;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.05) return;
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+        // 全屏弹窗（创作、设置等）不挪，只挪菜单这类小面板
+        if (r.width > Math.min(520, window.innerWidth * 0.55)) return;
+        const overlaps = r.right > dr.left + 2 && r.left < dr.right && r.bottom > dr.top && r.top < dr.bottom;
+        if (overlaps) {
+            if (!dockNudgeMap.has(el)) dockNudgeMap.set(el, el.style.getPropertyValue('translate'));
+            el.style.setProperty('translate', nudge, 'important');
+        }
+    });
+
+    // 弹层关掉落之后还原（这里刻意不看「是否还相交」，否则会来回抖）
+    dockNudgeMap.forEach((old, el) => {
+        const cs = el.isConnected ? getComputedStyle(el) : null;
+        const gone = !el.isConnected || !cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.05;
+        if (gone) {
+            try {
+                if (old) el.style.setProperty('translate', old);
+                else el.style.removeProperty('translate');
+            } catch (e) { /* 忽略 */ }
+            dockNudgeMap.delete(el);
+        }
+    });
+}
+
+/** 点 Dock 里的头像 / 通知后，短时间内高频盯一下弹层，出现即左移 */
+function watchPopovers(dock) {
+    if (dockNudgeTimer) clearInterval(dockNudgeTimer);
+    const end = Date.now() + 2600;
+    dockNudgeTimer = setInterval(() => {
+        try { nudgePopovers(dock); } catch (e) { /* 忽略 */ }
+        if (Date.now() > end) { clearInterval(dockNudgeTimer); dockNudgeTimer = null; }
+    }, 120);
+    nudgePopovers(dock);
+}
+
+function syncDock() {
+    if (!dockOn || dockBusy) return;
+    if (window.innerWidth < DOCK_MIN_WIDTH) return;
+    const header = dockHeader();
+    const existing = document.getElementById(DOCK_ID);
+    if (!header) {
+        if (existing) existing.style.display = 'none';
+        return;
+    }
+    if (existing) existing.style.display = '';
+    const area = dockActionArea(header);
+    if (!area) return;
+
+    dockBusy = true;
+    try {
+        injectDockStyle();
+        let dock = document.getElementById(DOCK_ID);
+        let createdNow = false;
+        if (!dock) {
+            createdNow = true;
+            dock = document.createElement('div');
+            dock.id = DOCK_ID;
+            dock.setAttribute('aria-label', 'PICKCAT 快捷 Dock');
+            dock.innerHTML = '<div class="pickcat-dock-shell">'
+                + '<div class="pickcat-dock-group" id="pickcat-dock-site"></div>'
+                + '<div class="pickcat-dock-sep"></div>'
+                + '<div class="pickcat-dock-group" id="pickcat-dock-own"></div>'
+                + '<div class="pickcat-dock-sep"></div>'
+                + '<div class="pickcat-dock-group" id="pickcat-dock-search"></div>'
+                + '</div>';
+            document.body.appendChild(dock);
+            if (createdNow) dock.dataset.dockPos = dockPos;
+            buildOwnDockButtons(dock.querySelector('#pickcat-dock-own'));
+            dock.addEventListener('click', (e) => {
+                if (e.target.closest('#' + DOCK_ID)) watchPopovers(dock);
+            }, true);
+        }
+        const siteGroup = dock.querySelector('#pickcat-dock-site');
+        const searchGroup = dock.querySelector('#pickcat-dock-search');
+        const ownGroup = dock.querySelector('#pickcat-dock-own');
+        if (ownGroup && !ownGroup.children.length) buildOwnDockButtons(ownGroup);
+
+        // 站点整块重建右侧操作区（比如登录态切换）时，Dock 里的旧按钮会变成孤儿：
+        // 只要新按钮和 Dock 里已有的同名项撞车，就整组清掉重收
+        const freshNodes = Array.from(area.children).filter(isDockableControl);
+        if (freshNodes.length) {
+            const stale = Array.from(siteGroup.children).some((docked) => freshNodes.some((n) => {
+                const a = docked.getAttribute('data-dock-label');
+                const b = dockLabelOf(n);
+                return a && b && a === b && docked !== n;
+            }));
+            if (stale) {
+                const now = Date.now();
+                if (now - dockChurn.at > 10000) dockChurn = { count: 0, at: now };
+                dockChurn.count += 1;
+                // 站点每次渲染都重造按钮的话，来回搬会拖死页面：连续多次就放弃 Dock
+                if (dockChurn.count > 8) {
+                    console.warn('[PICKCAT Plus Pro Max] 站点头栏持续重渲染，Dock 已自动关闭');
+                    dockOn = false;
+                    teardownDock();
+                    if (dockObserver) { dockObserver.disconnect(); dockObserver = null; }
+                    return;
+                }
+                // 只清站点按钮和搜索框，别把「设置 / 工坊」两个自有按钮一起清掉
+                Array.from(dock.querySelectorAll('#pickcat-dock-site > *, #pickcat-dock-search > *')).forEach((n) => n.remove());
+                dockOrigins.clear();
+            }
+        }
+
+        // 新出现的按钮收进 Dock
+        Array.from(area.children).forEach((el) => {
+            if (!isDockableControl(el)) return;
+            if (el.closest('#' + DOCK_ID)) return;
+            const isSearch = el.matches('form[role="search"]');
+            const label = isSearch ? '搜索' : dockLabelOf(el);
+            if (label) el.setAttribute('data-dock-label', label);
+            if (isSearch) el.setAttribute('data-pickcat-search', '1');
+            el.setAttribute(DOCK_STORE_ATTR, '1');
+            dockOrigins.set(el, { parent: area, next: el.nextElementSibling });
+            (isSearch ? searchGroup : siteGroup).appendChild(el);
+        });
+
+        // 已经进了 Dock 但被站点从文档里摘掉的，清出记录
+        Array.from(dockOrigins.keys()).forEach((node) => {
+            if (!node.isConnected) dockOrigins.delete(node);
+        });
+
+        document.documentElement.classList.add('pickcat-dock-on');
+        const host = document.getElementById('pickcat-settings-host');
+        if (host) host.classList.add('pickcat-dock-on');
+        positionDock(dock);
+        updateDockTop();
+    } finally {
+        dockBusy = false;
+    }
+}
+
+function teardownDock() {
+    const dock = document.getElementById(DOCK_ID);
+    dockBusy = true;
+    try {
+        restoreDockItems();
+        if (dock) dock.remove();
+        resetDockPadding();
+        if (dockPosTimer) { clearInterval(dockPosTimer); dockPosTimer = null; }
+        if (dockNudgeTimer) { clearInterval(dockNudgeTimer); dockNudgeTimer = null; }
+        restoreNudged();
+        document.documentElement.classList.remove('pickcat-dock-on');
+        const host = document.getElementById('pickcat-settings-host');
+        if (host) host.classList.remove('pickcat-dock-on');
+    } finally {
+        dockBusy = false;
+    }
+}
+
+function applyDock(enabled, pos) {
+    if (pos && DOCK_POSITIONS.indexOf(pos) !== -1) dockPos = pos;
+    dockOn = enabled === true && window.innerWidth >= DOCK_MIN_WIDTH;
+    if (!dockOn) {
+        teardownDock();
+        if (dockObserver) { dockObserver.disconnect(); dockObserver = null; }
+        if (dockPosTimer) { clearInterval(dockPosTimer); dockPosTimer = null; }
+        return;
+    }
+    injectDockStyle();
+    const header = dockHeader();
+    if (!header) { setTimeout(() => applyDock(enabled), 800); return; }
+    syncDock();
+    setTimeout(() => { try { positionDock(document.getElementById(DOCK_ID)); } catch (e) { /* 忽略 */ } }, 900);
+    if (!dockObserver) {
+        dockObserver = new MutationObserver(() => {
+            clearTimeout(dockTimer);
+            dockTimer = setTimeout(() => { try { syncDock(); } catch (e) { /* 忽略 */ } }, 160);
+        });
+        dockObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    if (!dockPosTimer) {
+        dockPosTimer = setInterval(() => {
+            try {
+                if (!dockOn) return;
+                const d = document.getElementById(DOCK_ID);
+                if (!d) return;
+                positionDock(d);
+                nudgePopovers(d);
+            } catch (e) { /* 忽略 */ }
+        }, 900);
+    }
+}
+
+function initDock() {
+    bindDockTopWatcher();
+    chrome.storage.local.get([DOCK_KEY, DOCK_POS_KEY], (res) => {
+        // 默认开启、默认贴右边
+        if (DOCK_POSITIONS.indexOf(res[DOCK_POS_KEY]) !== -1) dockPos = res[DOCK_POS_KEY];
+        applyDock(res[DOCK_KEY] !== false && res[DOCK_KEY] !== '0', dockPos);
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local') return;
+        if (changes[DOCK_KEY] || changes[DOCK_POS_KEY]) {
+            chrome.storage.local.get([DOCK_KEY, DOCK_POS_KEY], (res) => {
+                applyDock(res[DOCK_KEY] !== false && res[DOCK_KEY] !== '0', res[DOCK_POS_KEY]);
+            });
+        }
+    });
+    window.addEventListener('resize', () => {
+        clearTimeout(dockTimer);
+        dockTimer = setTimeout(() => {
+            chrome.storage.local.get([DOCK_KEY], (res) => {
+                applyDock(res[DOCK_KEY] !== false && res[DOCK_KEY] !== '0');
+            });
+        }, 220);
+    });
+}
+
+// ==========================================
+// 模块 4.6：Ctrl / Cmd + Alt + I / C / P / B / 4 插入站内短码
+// I = 召唤站内 AI 的 @{uuid}；C / P / B / 4 = 网友自制表情包 / 图片的 ![uuid] 引用。
+// 这些 uuid 手打太反人类，给快捷键直接塞进光标处；![...] 的英文叹号和方括号必须原样保留。
+// ==========================================
+(function initAiMentionShortcut() {
+    const AI_MENTION = '@{01a12b19-e2c8-7fd9-82b9-793cecea4dee} ';
+    // 站内图文短码：必须原样带英文感叹号和英文方括号，站点才认得出这是图片引用
+    const SHORTCUT_TEXT = {
+        i: AI_MENTION,
+        c: '![01a1ab20-078e-7718-a4ab-2976b3af9391]',
+        p: '![01a1b3b4-3649-7635-83d5-595afdeecf46]',
+        b: '![01a1b61e-18c0-72b1-8a04-5ab89b27c0a5]',
+        '4': '![01a1b5e0-487b-768c-979e-cb6102ef3411]'
+    };
+
+    function editableOf(el) {
+        if (!el || el.nodeType !== 1) return null;
+        if (el.isContentEditable) return el;
+        const tag = el.tagName;
+        if (tag === 'TEXTAREA') return el;
+        if (tag === 'INPUT') {
+            const type = (el.getAttribute('type') || 'text').toLowerCase();
+            return ['text', 'search', 'url', 'email', 'tel', ''].indexOf(type) !== -1 ? el : null;
+        }
+        if (el.getAttribute && el.getAttribute('role') === 'textbox') return el;
+        return null;
+    }
+
+    function caretEditable(target) {
+        const direct = editableOf(target);
+        if (direct) return direct;
+        const active = document.activeElement;
+        const byActive = editableOf(active);
+        if (byActive) return byActive;
+        // 焦点可能落在 contenteditable 的某个行内子节点上
+        let node = target;
+        while (node && node !== document.body) {
+            if (node.isContentEditable) return editableOf(node);
+            node = node.parentElement;
+        }
+        return null;
+    }
+
+    function insertIntoContentEditable(el, text) {
+        try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (err) { /* 忽略 */ } }
+        let ok = false;
+        try { ok = document.execCommand('insertText', false, text); } catch (e) { ok = false; }
+        if (ok) return;
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount) return;
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const node = document.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        try {
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+        } catch (e) { /* 忽略 */ }
+    }
+
+    function insertIntoValue(el, text) {
+        const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+        const next = el.value.slice(0, start) + text + el.value.slice(end);
+        try { el.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+        // 走原型上的 setter，React 的受控输入才会认这次改动
+        if (desc && desc.set) desc.set.call(el, next);
+        else el.value = next;
+        try { el.selectionStart = el.selectionEnd = start + text.length; } catch (e) { /* 忽略 */ }
+        try {
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+        } catch (e) {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    document.addEventListener('keydown', function (e) {
+        // Ctrl/Cmd + Alt + 字母/数字：插入站内短码
+        // i = 召唤站内 AI，c / p / b / 4 = 网友自制表情包的图片引用
+        // （Ctrl+Alt+I 才占用，Ctrl+I 富文本斜体照旧）
+        if (!(e.ctrlKey || e.metaKey) || !e.altKey || e.shiftKey) return;
+        let key = String(e.key || '').toLowerCase();
+        if (key === '' || key === 'unidentified') {
+            const m = /^Digit([0-9])$/.exec(e.code || '');
+            key = m ? m[1] : '';
+        }
+        const text = SHORTCUT_TEXT[key];
+        if (!text) return;
+        const el = caretEditable(e.target);
+        if (!el) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')) {
+            insertIntoContentEditable(el, text);
+        } else if ('value' in el) {
+            insertIntoValue(el, text);
+        }
+    }, true);
+})();
+
+// ==========================================
+// 模块 5：沉浸式内嵌设置面板 (Shadow DOM)
+// ==========================================
+let shadowRootInstance = null; 
+let panelRefreshHook = null;   // 设置面板的刷新函数（工坊安装/卸载插件后要重绘锁定状态）
+let panelOpenWorkshop = null;  // 外部（设置页）唤起工坊面板的入口
+let plusPanelFallback = null;      // 打开设置页彻底失败时的兜底面板
+
+// 打开完整设置页：优先让后台去开（后台不受页面手势限制），失败再本地直开
+function openSettingsPage() {
+    const localOpen = () => {
+        try { chrome.runtime.openOptionsPage(); }
+        catch (err) { if (plusPanelFallback) plusPanelFallback(); }
+    };
+    try {
+        chrome.runtime.sendMessage({ type: 'open-options' }, () => {
+            if (chrome.runtime.lastError) localOpen();
+        });
+    } catch (err) {
+        localOpen();
+    }
+}
+
+// ==========================================
+// 模块 5.5：插件设置租约（claims）
+// ------------------------------------------------------------
+// 设计原则：**永不改写用户自己的 storage 值**。
+// 插件要接管某几项设置时，只往 pickcat_ws_claims 里登记一条租约，
+// 读取配置时在内存里按「后装的优先」覆盖。卸载 = 撕掉租约，用户原值天然还在。
+// 这样即使浏览器崩溃、扩展被重装，用户的设置也不会丢。
+// ==========================================
+const CLAIMS_KEY = 'pickcat_ws_claims';
+const CLAIM_MAX = 5;          // 单个插件最多接管几项
+const CLAIM_MAX_PER_KEY = 3;  // 同一个设置项最多被几个插件争抢
+// 允许被接管的键 + 值类型（类型不对直接拒绝，防止往 storage 里塞奇怪的东西）
+const CLAIM_KEY_TYPES = {
+    pickcatBgUrl: 'text',
+    pickcatBgBase64: 'text',
+    pickcatLogo: 'text',
+    pickcatMaskEnabled: 'bool',
+    pickcatGlassSite: 'bool',
+    pickcatPostPopup: 'bool',
+    pickcatCursor: 'cursor',
+    pickcatCustomCursor: 'text',
+    pickcatHideCat: 'bool',
+    pickcatKitten4: 'bool',
+    pickcatCategoryList: 'bool',
+    pickcatCreationGrid: 'bool'
+};
+const CURSOR_ENUM = ['default', 'style1', 'style2', 'style3', 'style6', 'custom'];
+
+// 官方放在社区清单里的示例条目：这几个 id 允许保留「官方」标识（写死在这里，社区无法冒充）
+const TRUSTED_COMMUNITY_IDS = ['theme-neon'];
+
+// 当前主题皮肤声称适配的配色（用于「用户切到不匹配的模式时提示一次」）
+let activeThemeMode = 'any';
+let activeThemeName = '';
+let themeModeWarned = false;
+
+function checkThemeModeHint() {
+    if (activeThemeMode === 'any' || themeModeWarned) return;
+    const cur = isDarkMode() ? 'dark' : 'light';
+    if (cur === activeThemeMode) return;
+    themeModeWarned = true;
+    try {
+        Workshop.toast((activeThemeMode === 'dark' ? '🌙' : '☀️') + '「' + activeThemeName + '」在' +
+            (activeThemeMode === 'dark' ? '深色' : '浅色') + '模式下效果更好', 4200);
+    } catch (e) { /* 工坊还没挂载，忽略 */ }
+    setTimeout(() => { themeModeWarned = false; }, 30000);   // 30 秒内不重复打扰
+}
+
+// 校验一条 claim 的值是否符合类型；不合规返回 undefined
+function claimValueOk(key, value) {
+    const t = CLAIM_KEY_TYPES[key];
+    if (!t) return undefined;
+    if (t === 'bool') return (value === true || value === false) ? value : undefined;
+    if (t === 'cursor') return (typeof value === 'string' && CURSOR_ENUM.indexOf(value) >= 0) ? value : undefined;
+    if (t === 'text') {
+        if (typeof value !== 'string' || value.length > 200000) return undefined;
+        return value;
+    }
+    return undefined;
+}
+
+// 从 storage 里的 claims 对象取某项的生效值（后装的优先）
+function claimedValue(claims, key, fallback) {
+    const arr = claims && claims[key];
+    if (!Array.isArray(arr) || !arr.length) return fallback;
+    const v = arr[arr.length - 1];
+    return (v && typeof v === 'object' && 'value' in v) ? v.value : fallback;
+}
+
+// 撕掉一条租约（删掉某个插件对某个键的接管），然后立刻重新应用配置
+function releaseClaim(key, id, done) {
+    chrome.storage.local.get([CLAIMS_KEY], (res) => {
+        const claims = (res[CLAIMS_KEY] && typeof res[CLAIMS_KEY] === 'object') ? res[CLAIMS_KEY] : {};
+        if (Array.isArray(claims[key])) {
+            claims[key] = claims[key].filter((x) => !(x && x.id === id));
+            if (!claims[key].length) delete claims[key];
+        }
+        chrome.storage.local.set({ [CLAIMS_KEY]: claims }, () => {
+            loadAllConfigs();
+            if (panelRefreshHook) { try { panelRefreshHook(); } catch (e) { /* ignore */ } }
+            if (done) done();
+        });
+    });
+}
+
+function createSettingsPanel() {
+    if (document.getElementById('pickcat-settings-host')) return;
+
+    const host = document.createElement('div');
+    host.id = 'pickcat-settings-host';
+    document.body.appendChild(host);
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadowRootInstance = shadow;
+
+    shadow.innerHTML = `
+        <style>
+                        :host {
+                all: initial;
+                --primary: #4F46E5;
+                /* ---- 液态玻璃令牌（亮色） ---- */
+                --glass-frost: rgba(255,255,255,0.46);
+                --glass-card: rgba(255,255,255,0.32);
+                --glass-sheen: rgba(255,255,255,0.85);
+                --glass-border: rgba(255,255,255,0.55);
+                --text-main: #1e293b;
+                --text-muted: #64748b;
+                --border: rgba(255,255,255,0.5);
+                --switch-bg: rgba(120,128,150,0.40);
+                --panel-width: 520px;
+                --scroll-thumb: rgba(20,26,46,0.20);
+                --scroll-thumb-hover: rgba(20,26,46,0.36);
+                /* ---- 苹果式动效曲线 ---- */
+                --ease-apple: cubic-bezier(0.32, 0.72, 0, 1);
+                --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+                font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Segoe UI", sans-serif;
+                -webkit-font-smoothing: antialiased;
+                text-rendering: optimizeLegibility;
+            }
+            :host(.pickcat-dark) {
+                --glass-frost: rgba(24,28,42,0.52);
+                --glass-card: rgba(255,255,255,0.10);
+                --glass-sheen: rgba(255,255,255,0.24);
+                --glass-border: rgba(255,255,255,0.18);
+                --text-main: #f8fafd;
+                --text-muted: #bcc5d8;
+                --border: rgba(255,255,255,0.14);
+                --switch-bg: rgba(120,128,150,0.42);
+                --scroll-thumb: rgba(255,255,255,0.16);
+                --scroll-thumb-hover: rgba(255,255,255,0.32);
+            }
+
+            * { box-sizing: border-box; }
+
+            @media (max-width: 560px) {
+                :host { --panel-width: 96vw; }
+            }
+
+            /* ---- 液态玻璃设置面板：重模糊 + 高饱和 + 顶部镜面高光 ---- */
+            #settings-panel {
+                position: fixed; top: 0; right: calc(var(--panel-width) * -1);
+                width: var(--panel-width); height: 100vh;
+                background:
+                    linear-gradient(180deg, rgba(255,255,255,0.62) 0%, rgba(255,255,255,0.40) 42%, rgba(255,255,255,0.30) 100%);
+                backdrop-filter: blur(46px) saturate(185%);
+                -webkit-backdrop-filter: blur(46px) saturate(185%);
+                box-shadow:
+                    inset 0 1px 0 var(--glass-sheen),
+                    inset 0 0 0 1px rgba(255,255,255,0.14),
+                    -8px 0 30px rgba(15,20,40,0.12),
+                    0 30px 70px rgba(15,20,40,0.20);
+                border: none; border-left: 1px solid var(--glass-border);
+                border-radius: 30px 0 0 30px;
+                z-index: 2147483002; display: flex; flex-direction: column;
+                transition: right 0.55s var(--ease-apple), left 0.55s var(--ease-apple), transform 0.55s var(--ease-apple), opacity 0.45s var(--ease-apple);
+                transform: translateX(18px); opacity: 0;
+                overflow: hidden;
+                will-change: transform;
+            }
+            #settings-panel.open { right: 0; transform: translateX(0); opacity: 1; }
+
+            /* 球被拖到屏幕左半边时，面板改成从左滑出 */
+            #settings-panel.panel-left {
+                right: auto; left: calc(var(--panel-width) * -1);
+                border-left: none; border-right: 1px solid var(--glass-border);
+                border-radius: 0 30px 30px 0;
+                box-shadow:
+                    inset 0 1px 0 var(--glass-sheen),
+                    inset 0 0 0 1px rgba(255,255,255,0.14),
+                    8px 0 30px rgba(15,20,40,0.12),
+                    0 30px 70px rgba(15,20,40,0.20);
+                transform: translateX(-18px);
+            }
+            #settings-panel.panel-left.open { left: 0; right: auto; transform: translateX(0); }
+
+            /* 液态玻璃的顶部镜面反光层 */
+            #settings-panel::before {
+                content: ""; position: absolute; inset: 0;
+                border-radius: inherit; pointer-events: none;
+                background:
+                    linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0) 26%),
+                    radial-gradient(140% 42% at 100% 0%, rgba(255,255,255,0.28), rgba(255,255,255,0) 60%);
+                opacity: 0.9;
+            }
+
+            .panel-header {
+                display: flex; justify-content: space-between; align-items: center;
+                padding: 26px 28px 18px; flex-shrink: 0;
+            }
+            .panel-header h2 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.01em; color: var(--text-main); }
+            .close-btn {
+                background: rgba(255,255,255,0.35); border: 1px solid var(--glass-border); cursor: pointer; padding: 6px;
+                border-radius: 50%; display: flex;
+                backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+                box-shadow: inset 0 1px 0 rgba(255,255,255,0.6);
+                transition: transform 0.3s var(--ease-spring), background 0.25s var(--ease-apple);
+            }
+            .close-btn:hover { background: rgba(255,255,255,0.5); transform: scale(1.08); }
+            .close-btn:active { transform: scale(0.92); }
+            .close-btn svg { width: 22px; height: 22px; fill: var(--text-main); }
+
+            .panel-body { display: flex; flex: 1; overflow: hidden; position: relative; }
+
+            .nav-sidebar {
+                position: absolute; left: 0; top: 0; bottom: 0; z-index: 6;
+                width: 74px; display: flex;
+                flex-direction: column; align-items: flex-start; padding: 12px 10px; gap: 8px; flex-shrink: 0;
+                overflow: hidden; white-space: nowrap;
+                background: transparent;
+                border-right: 1px solid transparent;
+                transition: width 0.45s var(--ease-apple), background 0.3s var(--ease-apple), box-shadow 0.3s var(--ease-apple), border-color 0.3s var(--ease-apple);
+            }
+            .nav-sidebar:hover {
+                width: 188px;
+                background: var(--glass-card);
+                -webkit-backdrop-filter: blur(30px) saturate(180%);
+                backdrop-filter: blur(30px) saturate(180%);
+                border-right: 1px solid var(--glass-border);
+                box-shadow: 10px 0 30px rgba(15, 23, 42, 0.12);
+            }
+
+            .nav-item {
+                display: flex; align-items: center; height: 46px; width: 46px;
+                border-radius: 14px; cursor: pointer; transition: all 0.35s var(--ease-apple);
+                color: var(--text-main); overflow: hidden;
+            }
+            .nav-sidebar:hover .nav-item { width: 100%; }
+            .nav-item svg { width: 22px; height: 22px; fill: currentColor; flex-shrink: 0; margin-left: 12px; }
+            .nav-item .nav-text { margin-left: 12px; font-size: 14px; font-weight: 600; opacity: 0; transition: opacity 0.25s var(--ease-apple); }
+            .nav-sidebar:hover .nav-text { opacity: 1; }
+            .nav-item:hover { background: rgba(255,255,255,0.35); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5); }
+            .nav-item:active { transform: scale(0.94); }
+            .nav-item.active {
+                background: linear-gradient(180deg, #6366f1, #4F46E5);
+                color: #fff;
+                box-shadow: inset 0 1px 0 rgba(255,255,255,0.4), 0 6px 18px rgba(79,70,229,0.38);
+            }
+            :host(.pickcat-dark) .nav-item:hover { background: rgba(255,255,255,0.12); }
+
+            .content-area { flex: 1; padding: 20px 24px 28px 98px; overflow-y: auto; display: flex; flex-direction: column; gap: 22px; }
+            .tab-content { display: none; flex-direction: column; gap: 12px; animation: pickcat-tab-in 0.4s var(--ease-apple) both; }
+            .tab-content.active { display: flex; }
+            @keyframes pickcat-tab-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+
+            /* ★ 面板滚动条：细、圆角、不抢视线，hover 时才变亮 */
+            .content-area, .ws-modal-card { scrollbar-gutter: stable; overscroll-behavior: contain; }
+            .content-area::-webkit-scrollbar, .ws-modal-card::-webkit-scrollbar { width: 10px; height: 10px; }
+            .content-area::-webkit-scrollbar-track, .ws-modal-card::-webkit-scrollbar-track { background: transparent; }
+            .content-area::-webkit-scrollbar-thumb, .ws-modal-card::-webkit-scrollbar-thumb {
+                background-color: var(--scroll-thumb); border-radius: 999px; border: 3px solid transparent;
+                background-clip: content-box; transition: background-color 0.18s ease;
+            }
+            .content-area:hover::-webkit-scrollbar-thumb, .ws-modal-card:hover::-webkit-scrollbar-thumb { background-color: var(--scroll-thumb-hover); background-clip: content-box; }
+            .content-area::-webkit-scrollbar-thumb:active, .ws-modal-card::-webkit-scrollbar-thumb:active { background-color: var(--primary); background-clip: content-box; }
+            .content-area::-webkit-scrollbar-corner, .ws-modal-card::-webkit-scrollbar-corner { background: transparent; }
+
+            /* ★ 被插件接管的设置项标签 */
+            .ws-lock-tag {
+                display: inline-flex; align-items: center; gap: 4px;
+                margin-top: 6px; padding: 4px 10px; border-radius: 999px;
+                font-size: 11px; line-height: 1.4; cursor: pointer; user-select: none;
+                color: #92400e; background: rgba(251, 191, 36, 0.22); border: 1px solid rgba(251, 191, 36, 0.5); white-space: nowrap;
+            }
+            .ws-lock-tag:hover { background: rgba(251, 191, 36, 0.34); }
+            :host(.pickcat-dark) .ws-lock-tag { color: #fcd34d; background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.4); }
+            .section-title { font-size: 14px; font-weight: 700; color: var(--text-main); margin-bottom: 2px; letter-spacing: -0.01em; }
+
+            /* ---- 液态玻璃卡片 ---- */
+            .row-card {
+                background: linear-gradient(180deg, rgba(255,255,255,0.46), rgba(255,255,255,0.20));
+                border: 1px solid var(--glass-border);
+                border-radius: 18px; padding: 16px; display: flex; justify-content: space-between; align-items: center;
+                backdrop-filter: blur(20px) saturate(160%); -webkit-backdrop-filter: blur(20px) saturate(160%);
+                box-shadow: inset 0 1px 0 var(--glass-sheen), 0 6px 20px rgba(15,20,40,0.06);
+                transition: transform 0.35s var(--ease-apple), box-shadow 0.35s var(--ease-apple);
+            }
+            .row-card:hover { transform: translateY(-2px); box-shadow: inset 0 1px 0 var(--glass-sheen), 0 12px 30px rgba(15,20,40,0.10); }
+            .row-info { display: flex; flex-direction: column; gap: 4px; }
+            .row-title { font-size: 14px; font-weight: 600; color: var(--text-main); }
+            .row-desc { font-size: 12px; color: var(--text-muted); }
+
+            /* ---- 苹果风开关（弹簧手感） ---- */
+            .toggle-switch { position: relative; width: 46px; height: 26px; flex-shrink: 0; }
+            .toggle-switch input { opacity: 0; width: 0; height: 0; }
+            .toggle-slider {
+                position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0;
+                background-color: var(--switch-bg); transition: background 0.35s var(--ease-spring); border-radius: 999px;
+                box-shadow: inset 0 1px 2px rgba(0,0,0,0.12);
+            }
+            .toggle-slider:before {
+                position: absolute; content: ""; height: 20px; width: 20px; left: 3px; bottom: 3px;
+                background: linear-gradient(180deg, #ffffff, #f1f3f7); transition: transform 0.35s var(--ease-spring);
+                border-radius: 50%; box-shadow: 0 2px 5px rgba(0,0,0,0.24), 0 0 0 0.5px rgba(0,0,0,0.05);
+            }
+            input:checked + .toggle-slider { background: linear-gradient(180deg, #5b9dff, #3d7bff); }
+            input:checked + .toggle-slider:before { transform: translateX(20px); }
+
+            .input-group { display: flex; gap: 8px; width: 100%; margin-top: 8px; }
+            .input-group input {
+                flex: 1; padding: 10px 14px; border: 1px solid var(--glass-border); border-radius: 12px;
+                background: rgba(255,255,255,0.40); color: var(--text-main); font-size: 13px; outline: none;
+                backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+                box-shadow: inset 0 1px 2px rgba(15,20,40,0.05);
+                transition: border-color 0.25s var(--ease-apple), box-shadow 0.25s var(--ease-apple), background 0.25s;
+            }
+            .input-group input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79,70,229,0.18), inset 0 1px 2px rgba(15,20,40,0.05); background: rgba(255,255,255,0.55); }
+            .input-group button {
+                padding: 10px 18px; background: linear-gradient(180deg, #6366f1, #4F46E5); color: white; border: none;
+                border-radius: 12px; cursor: pointer; font-weight: 600;
+                box-shadow: inset 0 1px 0 rgba(255,255,255,0.32), 0 6px 18px rgba(79,70,229,0.36);
+                transition: transform 0.3s var(--ease-spring), filter 0.25s var(--ease-apple), box-shadow 0.3s var(--ease-apple);
+            }
+            .input-group button:hover { transform: translateY(-1px) scale(1.02); filter: brightness(1.08); box-shadow: inset 0 1px 0 rgba(255,255,255,0.32), 0 10px 26px rgba(79,70,229,0.42); }
+            .input-group button:active { transform: scale(0.95); filter: brightness(0.96); }
+
+            .btn-secondary, .btn-danger {
+                flex: 1; padding: 9px 12px; border-radius: 12px; cursor: pointer; font-weight: 600; font-size: 13px;
+                transition: transform 0.3s var(--ease-spring), background 0.25s var(--ease-apple), box-shadow 0.3s var(--ease-apple); text-align: center;
+            }
+            .btn-secondary:hover { transform: translateY(-1px); }
+            .btn-danger:hover { transform: translateY(-1px); }
+            .btn-secondary:active, .btn-danger:active { transform: scale(0.95); }
+            .btn-secondary { background: rgba(16, 185, 129, 0.12); color: #059669; border: 1px solid rgba(16, 185, 129, 0.32); backdrop-filter: blur(10px); }
+            .btn-secondary:hover { background: rgba(16, 185, 129, 0.2); box-shadow: 0 6px 16px rgba(16,185,129,0.18); }
+            .btn-danger { background: rgba(239, 68, 68, 0.12); color: #dc2626; border: 1px solid rgba(239, 68, 68, 0.32); backdrop-filter: blur(10px); }
+            .btn-danger:hover { background: rgba(239, 68, 68, 0.2); box-shadow: 0 6px 16px rgba(239,68,68,0.18); }
+
+            .cursor-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+            .cursor-item {
+                padding: 10px; background: linear-gradient(180deg, rgba(255,255,255,0.42), rgba(255,255,255,0.18));
+                border: 1px solid var(--glass-border); border-radius: 12px; text-align: center; font-size: 13px; color: var(--text-main); cursor: pointer;
+                backdrop-filter: blur(12px); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5);
+                transition: transform 0.3s var(--ease-apple), border-color 0.25s, box-shadow 0.3s;
+            }
+            .cursor-item:hover { transform: translateY(-1px); }
+            .cursor-item.active { border-color: var(--primary); background: rgba(79,70,229,0.12); color: var(--primary); font-weight: bold; box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 0 0 3px rgba(79,70,229,0.14); }
+
+            .suffix-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+            .suffix-item { display: flex; justify-content: space-between; padding: 10px; background: rgba(255,255,255,0.34); border: 1px solid var(--glass-border); border-radius: 12px; color: var(--text-main); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5); }
+
+            .disabled-area { opacity: 0.4; pointer-events: none; filter: grayscale(1); transition: all 0.35s var(--ease-apple); }
+            input[type="file"] { display: none; }
+
+            /* ---------- 创意工坊 ---------- */
+            .ws-top { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+            .ws-search { flex: 1; padding: 9px 12px; border-radius: 12px; border: 1px solid var(--glass-border); background: rgba(255,255,255,0.36); color: var(--text-main); font-size: 13px; outline: none; backdrop-filter: blur(12px); box-shadow: inset 0 1px 2px rgba(15,20,40,0.05); transition: box-shadow 0.25s, border-color 0.25s; }
+            .ws-search:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79,70,229,0.16); }
+            .ws-status { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-muted); margin-bottom: 10px; gap: 8px; }
+            .ws-safemode { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+            .ws-safemode input { accent-color: #ef4444; }
+            .ws-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+            .ws-chip { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--glass-border); background: rgba(255,255,255,0.30); color: var(--text-muted); font-size: 12px; cursor: pointer; backdrop-filter: blur(10px); transition: all 0.25s var(--ease-apple); }
+            .ws-chip:hover { transform: translateY(-1px); background: rgba(255,255,255,0.45); }
+            .ws-chip.active { border-color: var(--primary); color: var(--primary); background: rgba(79,70,229,0.14); font-weight: 600; box-shadow: 0 0 0 2px rgba(79,70,229,0.12); }
+            .ws-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+            .ws-card {
+                border: 1px solid var(--glass-border); background: linear-gradient(180deg, rgba(255,255,255,0.42), rgba(255,255,255,0.18));
+                border-radius: 16px; padding: 10px; display: flex; flex-direction: column; gap: 6px;
+                backdrop-filter: blur(16px) saturate(150%); -webkit-backdrop-filter: blur(16px) saturate(150%);
+                box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 4px 14px rgba(15,20,40,0.05);
+                transition: transform 0.35s var(--ease-apple), box-shadow 0.35s var(--ease-apple);
+            }
+            .ws-card:hover { transform: translateY(-2px); box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), 0 10px 26px rgba(15,20,40,0.10); }
+            .ws-card-revoked { opacity: .6; border-style: dashed; }
+            .ws-card-revoked .ws-name { text-decoration: line-through; }
+            .ws-card-head { display: flex; align-items: center; gap: 6px; }
+            .ws-emoji { font-size: 16px; line-height: 1; }
+            .ws-name { font-size: 13px; font-weight: 600; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+            .ws-badge { font-size: 10px; padding: 2px 6px; border-radius: 5px; background: rgba(34,197,94,0.16); color: #16a34a; white-space: nowrap; }
+            .ws-badge.warn { background: rgba(245,158,11,0.16); color: #d97706; }
+            .ws-preview { height: 32px; border-radius: 9px; border: 1px solid var(--glass-border); box-shadow: inset 0 1px 0 rgba(255,255,255,0.4); }
+            .ws-desc { font-size: 11.5px; line-height: 1.5; color: var(--text-muted); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+            .ws-author { font-size: 10.5px; color: var(--text-muted); opacity: .85; margin: -3px 0 7px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .ws-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+            .ws-tag { font-size: 10px; padding: 2px 6px; border-radius: 5px; background: rgba(99,102,241,0.14); color: var(--primary); }
+            .ws-tag.danger { background: rgba(239,68,68,0.14); color: #ef4444; }
+            .ws-tag.claim { background: rgba(245,158,11,0.18); color: #b45309; }
+            .ws-tag.warn { background: rgba(239,68,68,0.14); color: #ef4444; }
+            :host(.pickcat-dark) .ws-tag.claim { background: rgba(245,158,11,0.18); color: #fbbf24; }
+            :host(.pickcat-dark) .ws-tag.warn { background: rgba(239,68,68,0.18); color: #fca5a5; }
+            .ws-actions { display: flex; gap: 6px; margin-top: 2px; }
+            .ws-btn { flex: 1; padding: 7px 8px; font-size: 12px; border-radius: 10px; border: 1px solid var(--glass-border); background: rgba(255,255,255,0.28); color: var(--text-main); cursor: pointer; transition: transform 0.25s var(--ease-apple), border-color 0.2s, color 0.2s, background 0.2s; backdrop-filter: blur(10px); }
+            .ws-btn:hover { border-color: var(--primary); color: var(--primary); background: rgba(255,255,255,0.4); transform: translateY(-1px); }
+            .ws-btn:active { transform: scale(0.95); }
+            .ws-btn.primary { background: linear-gradient(180deg, #6366f1, #4F46E5); border-color: rgba(79,70,229,0.5); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,0.3), 0 6px 16px rgba(79,70,229,0.32); }
+            .ws-btn.primary:hover { opacity: 0.9; color: #fff; transform: translateY(-1px); }
+            .ws-btn.danger { background: #ef4444; border-color: rgba(239,68,68,0.5); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,0.3), 0 6px 16px rgba(239,68,68,0.3); }
+            .ws-empty { grid-column: 1 / -1; text-align: center; color: var(--text-muted); font-size: 12.5px; padding: 26px 8px; line-height: 1.8; }
+            .ws-settings { display: none; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px dashed var(--glass-border); margin-top: 2px; }
+            .ws-settings.open { display: flex; }
+            .ws-settings label { font-size: 11px; color: var(--text-muted); }
+            .ws-settings input { padding: 7px 10px; font-size: 12px; border-radius: 9px; border: 1px solid var(--glass-border); background: rgba(255,255,255,0.34); color: var(--text-main); outline: none; backdrop-filter: blur(10px); }
+            .ws-settings select { padding: 7px 10px; font-size: 12px; border-radius: 9px; border: 1px solid var(--glass-border); background: rgba(255,255,255,0.34); color: var(--text-main); outline: none; cursor: pointer; backdrop-filter: blur(10px); }
+            .ws-settings .ws-switch-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-main); cursor: pointer; padding: 2px 0; }
+            .ws-settings .ws-switch-row input[type="checkbox"] { width: 15px; height: 15px; margin: 0; padding: 0; cursor: pointer; accent-color: var(--primary); }
+            .ws-settings .ws-hint { font-size: 10.5px; color: var(--text-muted); line-height: 1.5; }
+            .ws-modal { position: fixed; inset: 0; z-index: 2147483003; display: none; align-items: center; justify-content: center; background: rgba(15,20,40,0.38); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+            .ws-modal.open { display: flex; }
+            .ws-modal-card {
+                width: min(400px, 86vw); max-height: 78vh; overflow: auto;
+                background: linear-gradient(180deg, rgba(255,255,255,0.68), rgba(255,255,255,0.38));
+                border: 1px solid var(--glass-border); border-radius: 26px; padding: 20px;
+                backdrop-filter: blur(44px) saturate(180%); -webkit-backdrop-filter: blur(44px) saturate(180%);
+                box-shadow: inset 0 1px 0 var(--glass-sheen), inset 0 0 0 1px rgba(255,255,255,0.14), 0 30px 90px rgba(15,20,40,0.35);
+                animation: pickcat-modal-in 0.5s var(--ease-spring) both;
+            }
+            @keyframes pickcat-modal-in { from { opacity: 0; transform: translateY(14px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }
+            .ws-modal-title { font-size: 15px; font-weight: 700; color: var(--text-main); margin: 0 0 6px; }
+            .ws-modal-sub { font-size: 12px; color: var(--text-muted); margin: 0 0 12px; line-height: 1.6; }
+            .ws-perm { display: flex; gap: 8px; font-size: 12px; padding: 8px 10px; border-radius: 11px; background: rgba(15,20,40,0.04); margin-bottom: 6px; color: var(--text-main); align-items: flex-start; }
+            .ws-perm.high { background: rgba(239,68,68,0.12); }
+            .ws-perm.claim { background: rgba(245,158,11,0.16); }
+            .ws-perm-txt { flex: 1; line-height: 1.5; }
+            .ws-modal-foot { display: flex; gap: 8px; margin-top: 14px; }
+            .ws-consent-check { display: flex; gap: 9px; align-items: flex-start; margin-top: 14px; padding: 12px 13px; border-radius: 13px; background: rgba(15,20,40,0.05); border: 1px solid var(--glass-border); cursor: pointer; font-size: 12.5px; line-height: 1.55; color: var(--text-main); }
+            .ws-consent-check input { margin: 2px 0 0; width: 15px; height: 15px; flex-shrink: 0; cursor: pointer; accent-color: var(--primary); }
+            .ws-btn[disabled] { opacity: 0.45; cursor: not-allowed; }
+            .ws-btn[disabled]:hover { background: var(--primary); transform: none; }
+
+            /* 设置项已全部并入「PICKCAT Plus Pro Max 设置」页，面板只保留创意工坊 */
+            .nav-item:not([data-tab="tab-workshop"]) { display: none !important; }
+            .tab-content:not(#tab-workshop) { display: none !important; }
+            #tab-workshop { display: block !important; }
+        </style>
+
+        <div id="settings-panel">
+            <div class="panel-header">
+                <h2>创意工坊</h2>
+                <button class="close-btn" id="close-panel">
+                    <svg viewBox="0 0 24 24"><path d="M6.225 4.811a1 1 0 0 0-1.414 1.414L10.586 12l-5.775 5.775a1 1 0 1 0 1.414 1.414L12 13.414l5.775 5.775a1 1 0 0 0 1.414-1.414L13.414 12l5.775-5.775a1 1 0 0 0-1.414-1.414L12 10.586 6.225 4.811z"/></svg>
+                </button>
+            </div>
+            
+            <div class="panel-body">
+                <div class="nav-sidebar">
+                    <div class="nav-item active" data-tab="tab-appearance">
+                        <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18c1.66 0 3-1.34 3-3 0-.55-.45-1-1-1s-1 .45-1 1c0 .55-.45 1-1 1-3.86 0-7-3.14-7-7s3.14-7 7-7 7 3.14 7 7c0 1.1-.9 2-2 2h-1.5c-1.38 0-2.5 1.12-2.5 2.5S14.62 19 16 19h2c1.66 0 3-1.34 3-3a9 9 0 0 0-9-9z"/></svg>
+                        <span class="nav-text">外观设置</span>
+                    </div>
+                    <div class="nav-item" data-tab="tab-logo">
+                        <svg viewBox="0 0 24 24"><path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></svg>
+                        <span class="nav-text">站点 Logo</span>
+                    </div>
+                    <div class="nav-item" data-tab="tab-typing">
+                        <svg viewBox="0 0 24 24"><path d="M20 5H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 12H4V7h16v10zm-9-2h2V9h-2v6zm-4 0h2v-4H7v4zm8 0h2v-2h-2v2z"/></svg>
+                        <span class="nav-text">输入增强</span>
+                    </div>
+                    <div class="nav-item" data-tab="tab-workshop">
+                        <svg viewBox="0 0 24 24"><path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5C13 2.12 11.88 1 10.5 1S8 2.12 8 3.5V5H4c-1.1 0-2 .9-2 2v3.8h1.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2V20c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7s2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5c1.38 0 2.5-1.12 2.5-2.5S21.88 11 20.5 11z"/></svg>
+                        <span class="nav-text">创意工坊</span>
+                    </div>
+                    <div class="nav-item" data-tab="tab-boost">
+                        <svg viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>
+                        <span class="nav-text">编辑器与 AI</span>
+                    </div>
+                    <div class="nav-item" data-tab="tab-about">
+                        <svg viewBox="0 0 24 24"><path d="M11 7h2v2h-2zm0 4h2v6h-2zm1-9C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/></svg>
+                        <span class="nav-text">关于</span>
+                    </div>
+                </div>
+
+                <div class="content-area">
+                    <div class="tab-content active" id="tab-appearance">
+                        <div class="section-title">🖼️ 自定义背景图</div>
+                        <div class="row-card" style="flex-direction: column; align-items: stretch;">
+                            <div class="input-group">
+                                <input type="text" id="bgInput" placeholder="粘贴图床直链...">
+                                <button id="saveBgBtn">保存</button>
+                            </div>
+                            <div style="display:flex; gap:8px; margin-top:8px;">
+                                <input type="file" id="bgFileUpload" accept="image/*">
+                                <button id="uploadBgBtn" class="btn-secondary">📁 上传本地图片</button>
+                                <button id="clearBgBtn" class="btn-danger">🗑️ 恢复默认</button>
+                            </div>
+                        </div>
+
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">开启背景遮罩</div>
+                                <div class="row-desc">保护文字清晰度，背景变暗</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="maskToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">全站磨砂玻璃</div>
+                                <div class="row-desc">整站卡片与头部磨砂化，带入场浮现与悬停上浮动效</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="glassSiteToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">帖子浮窗</div>
+                                <div class="row-desc">轻量版浮窗：原地放大成双栏。若「刷帖体验优化」里的浮层预览开着，以那一套（功能更全）为准</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="postPopupToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+
+                        <div class="section-title" style="margin-top: 12px;">✨ 个性化组件</div>
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">隐藏右下角大猫</div>
+                                <div class="row-desc">干掉碍眼的背景装饰</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="hideCatToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">创作快捷入口（K3 / K4 / BoxPlay / VOXA）</div>
+                                <div class="row-desc">在创作栏追加这几个入口，关掉即消失</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="kitten4Toggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">倒反天罡：分区改列表</div>
+                                <div class="row-desc">让方块分区变成横条</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="categoryListToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">倒反天罡：创作改网格</div>
+                                <div class="row-desc">让编辑器列表变成方块</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="creationGridToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+
+                        <div class="section-title" style="margin-top: 12px;">🖱️ 鼠标指针</div>
+                        <div class="cursor-grid" id="cursorGrid">
+                            <div class="cursor-item" data-val="default">默认</div>
+                            <div class="cursor-item" data-val="style1">款式1</div>
+                            <div class="cursor-item" data-val="style2">款式2</div>
+                            <div class="cursor-item" data-val="style3">款式3</div>
+                            <div class="cursor-item" data-val="style6">万圣</div>
+                            <div class="cursor-item" data-val="custom">✨ 自定义</div>
+                        </div>
+                        <input type="file" id="customCursorFile" accept="image/png">
+                    </div>
+
+                    <div class="tab-content" id="tab-logo">
+                        <div class="section-title">🪐 自定义站点 Logo</div>
+                        <div class="row-card" style="flex-direction: column; align-items: stretch;">
+                            <div class="input-group">
+                                <input type="text" id="logoInput" placeholder="粘贴图床直链...">
+                                <button id="saveLogoBtn">保存</button>
+                            </div>
+                            <div style="display:flex; gap:8px; margin-top:8px;">
+                                <input type="file" id="logoFileUpload" accept="image/*">
+                                <button id="uploadLogoBtn" class="btn-secondary">📁 上传本地图片</button>
+                                <button id="clearLogoBtn" class="btn-danger">🗑️ 恢复默认</button>
+                            </div>
+                        </div>
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">替换左上角 PICKCAT logo</div>
+                                <div class="row-desc">粘贴图片直链或上传本地图片后自动生效，恢复默认即还原</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="tab-content" id="tab-typing">
+                        <div class="row-card">
+                            <div class="row-info">
+                                <div class="row-title">启用自动加后缀</div>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" id="suffixEnableToggle">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        
+                        <div id="suffix-settings-area" style="display: flex; flex-direction: column; gap: 12px;">
+                            <div class="row-card" style="flex-direction: column; align-items: stretch;">
+                                <div class="row-title">当前后缀列表</div>
+                                <div class="suffix-list" id="suffixList"></div>
+                                <div class="input-group">
+                                    <input type="text" id="newSuffixInput" placeholder="输入新后缀 (如: 喵~)">
+                                    <button id="addSuffixBtn">添加</button>
+                                </div>
+                            </div>
+
+                            <div class="row-card">
+                                <div class="row-info">
+                                    <div class="row-title">加后缀模式</div>
+                                </div>
+                                <select id="suffixMode" style="padding:6px; border-radius:6px; border:1px solid var(--border); background:var(--bg-card); color:var(--text-main);">
+                                    <option value="line">按行加 (换行时)</option>
+                                    <option value="sentence">按句加 (标点前)</option>
+                                </select>
+                            </div>
+
+                            <div class="row-card">
+                                <div class="row-info">
+                                    <div class="row-title">随机选一个</div>
+                                </div>
+                                <label class="toggle-switch">
+                                    <input type="checkbox" id="randomToggle">
+                                    <span class="toggle-slider"></span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="tab-content" id="tab-workshop">
+                        <div class="ws-top">
+                            <input type="text" class="ws-search" id="wsSearch" placeholder="搜索主题 / 插件 / 作者…">
+                            <button class="ws-btn" id="wsRefresh" title="从 jsDelivr 重新拉取社区清单"
+                                style="flex:0 0 auto; white-space:nowrap; padding:8px 10px; font-size:12px;">🌐 同步</button>
+                        </div>
+                        <div class="ws-status">
+                            <span id="wsStatusText">已安装 0 个 · 运行中 0 个</span>
+                            <label class="ws-safemode" title="安全模式：立刻停用所有插件，主题不受影响">
+                                <input type="checkbox" id="wsSafeMode">
+                                <span>⛑ 安全模式</span>
+                            </label>
+                        </div>
+                        <div class="ws-chips" id="wsChips">
+                            <div class="ws-chip active" data-filter="all">全部</div>
+                            <div class="ws-chip" data-filter="theme">个性主题</div>
+                            <div class="ws-chip" data-filter="plugin">功能增强</div>
+                            <div class="ws-chip" data-filter="ai">AI·第三方</div>
+                        </div>
+                        <div class="ws-grid" id="wsGrid">
+                            <div class="ws-empty">正在加载工坊清单…</div>
+                        </div>
+                    </div>
+
+                    <div class="tab-content" id="tab-boost">
+                        <div class="section-title">✍️ 富文本编辑器</div>
+                        <div class="row-card" style="flex-direction:column; align-items:flex-start; gap:8px;">
+                            <div class="row-title">发帖页自动挂载</div>
+                            <div style="font-size:12px; color:var(--text-muted); line-height:1.65;">
+                                类 Word 工具栏、Markdown 双向实时同步、粘贴净化、整站鸿蒙字体；右上角可切换紧凑 / 分组工具栏。
+                            </div>
+                        </div>
+
+                        <div class="section-title" style="margin-top:14px;">🤖 AI 能力</div>
+                        <div class="row-card" style="flex-direction:column; align-items:flex-start; gap:8px;">
+                            <div class="row-title">写帖助手 · AI 排版 · 帖子总结 · 回帖助手</div>
+                            <div style="font-size:12px; color:var(--text-muted); line-height:1.65;">
+                                全部走 OpenAI 兼容协议，支持 DeepSeek / 豆包 / 通义 / Kimi / 智谱 / 硅基流动 / OpenRouter / 本地 Ollama。密钥只存在本机。
+                            </div>
+                        </div>
+
+                        <div class="section-title" style="margin-top:14px;">🛋️ 刷帖增强</div>
+                        <div class="row-card" style="flex-direction:column; align-items:flex-start; gap:8px;">
+                            <div class="row-title">浮层预览 · 网格信息流 · 起始页 · 小组件 · 搜索页 · 账号工牌</div>
+                            <div style="font-size:12px; color:var(--text-muted); line-height:1.65;">
+                                点帖子不跳页、一屏多卡、Windows 8 磁贴起始页、右栏可拖拽小组件与 3D 工牌；站内通知可转成系统通知。
+                            </div>
+                        </div>
+
+                        <div style="margin-top:16px; display:flex; gap:8px;">
+                            <button id="openFullSettingsBtn" class="btn-secondary" style="flex:1; padding:11px;">⚙️ 打开编辑器与 AI 详细设置</button>
+                        </div>
+                        <p style="margin:10px 0 0; font-size:12px; color:var(--text-muted); line-height:1.6;">
+                            模型、字体、浮层、小组件、通知、开放接口等开关都在那一页；左上角还能按关键词搜索设置。
+                        </p>
+                    </div>
+
+                    <div class="tab-content" id="tab-about">
+                        <div class="section-title">官方版本</div>
+                        <div class="row-card" style="flex-direction: column; align-items: flex-start; gap: 12px;">
+                            <h3 style="margin:0; color:var(--text-main);">PICKCAT Plus Pro Max v1.0</h3>
+                            <p style="margin:0; font-size:13px; color:var(--text-muted); line-height:1.6;">
+                                一个由社区开发者手搓的非官方 PICKCAT 增强插件。<br>
+                                旨在提供更顺手、更沉浸的社区体验。
+                            </p>
+                            <div style="display:flex; flex-direction:column; gap:6px;">
+                                <a href="https://github.com/lszh2012/Pickcat-Plus" target="_blank" rel="noopener" style="color:var(--primary); font-size:13px; text-decoration:none;">👉 访问 GitHub 仓库</a>
+                                <a href="https://pickcat.dao3.fun/profile/01a0d3af-d524-7801-a9df-dea9be93072a" target="_blank" rel="noopener" style="color:var(--primary); font-size:13px; text-decoration:none;">🐾 我的 PICKCAT 主页</a>
+                            </div>
+                        </div>
+                        <div class="section-title" style="margin-top:14px;">现有版本</div>
+                        <div class="row-card" style="flex-direction: column; align-items: flex-start; gap: 12px;">
+                            <h3 style="margin:0; color:var(--text-main);">PICKCAT Plus Pro Max v1.0（编辑器 / AI 一体版）</h3>
+                            <p style="margin:0; font-size:13px; color:var(--text-muted); line-height:1.6;">
+                                基于社区版定制的个人增强版：液态玻璃主题、苹果式动效，<br>
+                                支持站点 Logo 替换与自定义背景；2.0 起内置富文本编辑器与 AI 助手。<br>
+                                由 lxy24 维护，基于 helencpu 的 Pickcat Pro 和 grant 的 pickscribe 开发。
+                            </p>
+                        </div>
+                        <div style="margin-top:16px; width:100%; display:flex; gap:8px;">
+                            <button id="resetAllBtn" style="flex:1; padding:10px; background:#ef4444; color:white; border:none; border-radius:8px; cursor:pointer; font:inherit;">🔄 重置 Plus 外观设置</button>
+                            <button id="resetCancelBtn" style="display:none; padding:10px 14px; background:transparent; color:var(--text-muted); border:1px solid var(--border); border-radius:8px; cursor:pointer; font:inherit;">取消</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+
+    const panel = shadow.getElementById('settings-panel');
+    const closeBtn = shadow.getElementById('close-panel');
+
+    /* 悬浮球已移除：设置与创意工坊的入口都在账号菜单 / Dock 里，面板只作为兜底 */
+    function openPanel() {
+        panel.classList.remove('panel-left');
+        panel.classList.add('open');
+    }
+
+    // 设置页兜底：后台/本地都开不了时退回面板
+    plusPanelFallback = openPanel;
+
+    const openFullSettingsBtn = shadow.getElementById('openFullSettingsBtn');
+    if (openFullSettingsBtn) {
+        openFullSettingsBtn.addEventListener('click', openSettingsPage);
+    }
+
+    closeBtn.addEventListener('click', () => {
+        panel.classList.remove('open');
+    });
+
+    const navItems = shadow.querySelectorAll('.nav-item');
+    const tabContents = shadow.querySelectorAll('.tab-content');
+    navItems.forEach(item => {
+        item.addEventListener('click', () => {
+            navItems.forEach(i => i.classList.remove('active'));
+            tabContents.forEach(c => c.classList.remove('active'));
+            item.classList.add('active');
+            shadow.getElementById(item.dataset.tab).classList.add('active');
+            if (item.dataset.tab === 'tab-workshop') {
+                try { Workshop.onTabOpen(); } catch (e) { /* 工坊尚未挂载时忽略 */ }
+            }
+        });
+    });
+
+    panelOpenWorkshop = () => {
+        openPanel();
+        const wk = shadow.querySelector('.nav-item[data-tab="tab-workshop"]');
+        if (wk) wk.click();
+        else { try { Workshop.onTabOpen(); } catch (e) { /* 工坊尚未挂载 */ } }
+    };
+
+    const bgInput = shadow.getElementById('bgInput');
+    const saveBgBtn = shadow.getElementById('saveBgBtn');
+    const bgFileUpload = shadow.getElementById('bgFileUpload');
+    const uploadBgBtn = shadow.getElementById('uploadBgBtn');
+    const clearBgBtn = shadow.getElementById('clearBgBtn');
+    const maskToggle = shadow.getElementById('maskToggle');
+    const glassSiteToggle = shadow.getElementById('glassSiteToggle');
+    const postPopupToggle = shadow.getElementById('postPopupToggle');
+
+    const logoInput = shadow.getElementById('logoInput');
+    const saveLogoBtn = shadow.getElementById('saveLogoBtn');
+    const logoFileUpload = shadow.getElementById('logoFileUpload');
+    const uploadLogoBtn = shadow.getElementById('uploadLogoBtn');
+    const clearLogoBtn = shadow.getElementById('clearLogoBtn');
+    
+    const hideCatToggle = shadow.getElementById('hideCatToggle');
+    const kitten4Toggle = shadow.getElementById('kitten4Toggle');
+    const categoryListToggle = shadow.getElementById('categoryListToggle');
+    const creationGridToggle = shadow.getElementById('creationGridToggle');
+    const cursorItems = shadow.querySelectorAll('.cursor-item');
+    const customCursorFile = shadow.getElementById('customCursorFile');
+
+    const suffixEnableToggle = shadow.getElementById('suffixEnableToggle');
+    const suffixSettingsArea = shadow.getElementById('suffix-settings-area');
+    const suffixListEl = shadow.getElementById('suffixList');
+    const newSuffixInput = shadow.getElementById('newSuffixInput');
+    const addSuffixBtn = shadow.getElementById('addSuffixBtn');
+    const suffixMode = shadow.getElementById('suffixMode');
+    const randomToggle = shadow.getElementById('randomToggle');
+    const resetAllBtn = shadow.getElementById('resetAllBtn');
+
+    // ★ 插件接管设置：置灰 + 「🔒 由 X 接管」标签，点标签当场释放
+    function lockTargets() {
+        return [
+            { key: 'pickcatBgUrl', els: [bgInput, saveBgBtn, uploadBgBtn] },
+            { key: 'pickcatBgBase64', els: [bgInput, saveBgBtn, uploadBgBtn], quiet: true },
+            { key: 'pickcatLogo', els: [logoInput, saveLogoBtn, uploadLogoBtn] },
+            { key: 'pickcatMaskEnabled', els: [maskToggle] },
+            { key: 'pickcatHideCat', els: [hideCatToggle] },
+            { key: 'pickcatKitten4', els: [kitten4Toggle] },
+            { key: 'pickcatCategoryList', els: [categoryListToggle] },
+            { key: 'pickcatCreationGrid', els: [creationGridToggle] },
+            { key: 'pickcatCursor', els: Array.prototype.slice.call(cursorItems) },
+            { key: 'pickcatCustomCursor', els: [customCursorFile], quiet: true }
+        ];
+    }
+
+    // 只还原「被接管置灰」的控件，别把 refreshPanelUI 自己加上的禁用状态一起放开
+    const claimDisabled = new Set();
+
+    function applyClaimLocks(claims) {
+        const defs = lockTargets();
+        defs.forEach((d) => {
+            d.els.forEach((el) => {
+                if (el && claimDisabled.has(el)) {
+                    el.disabled = false;
+                    el.removeAttribute('title');
+                    claimDisabled.delete(el);
+                }
+            });
+            const row = d.els[0] && d.els[0].closest ? d.els[0].closest('.row-card') : null;
+            if (row) { row.style.opacity = ''; row.classList.remove('locked-row'); }
+        });
+        shadow.querySelectorAll('.ws-lock-tag').forEach((n) => n.remove());
+
+        Object.keys(claims || {}).forEach((key) => {
+            const arr = claims[key];
+            if (!Array.isArray(arr) || !arr.length) return;
+            const rec = arr[arr.length - 1] || {};
+            const who = rec.name || rec.id || '插件';
+            defs.filter((d) => d.key === key).forEach((d) => {
+                d.els.forEach((el) => {
+                    if (!el) return;
+                    el.disabled = true;
+                    el.title = '该项正被「' + who + '」接管，卸载该插件后自动恢复';
+                    claimDisabled.add(el);
+                });
+                const row = d.els[0] && d.els[0].closest ? d.els[0].closest('.row-card') : null;
+                if (row) { row.style.opacity = '0.6'; row.classList.add('locked-row'); }
+                if (d.quiet) return;
+                const anchor = row || (d.els[0] && d.els[0].parentElement);
+                if (!anchor || anchor.querySelector('.ws-lock-tag')) return;
+                const tag = document.createElement('span');
+                tag.className = 'ws-lock-tag';
+                tag.textContent = '🔒 由「' + who + '」接管 · 点此释放';
+                tag.title = '点击立即释放该设置；插件可能显示异常，可在创意工坊重新安装';
+                tag.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    releaseClaim(key, rec.id);
+                });
+                anchor.appendChild(tag);
+            });
+        });
+    }
+
+    function refreshPanelUI() {
+        chrome.storage.local.get(null, (res) => {
+            if (res.pickcatBgBase64) {
+                bgInput.value = '已加载本地图片';
+                bgInput.disabled = true;
+            } else if (res.pickcatBgUrl) {
+                bgInput.value = res.pickcatBgUrl;
+                bgInput.disabled = false;
+            } else {
+                bgInput.value = '';
+                bgInput.disabled = false;
+            }
+            if (res.pickcatLogo) {
+                const isData = String(res.pickcatLogo).startsWith('data:');
+                logoInput.value = isData ? '已加载本地图片' : res.pickcatLogo;
+                logoInput.disabled = isData;
+            } else {
+                logoInput.value = '';
+                logoInput.disabled = false;
+            }
+            maskToggle.checked = res.pickcatMaskEnabled === true;
+            postPopupToggle.checked = res.pickcatPostPopup === true;
+            hideCatToggle.checked = res.pickcatHideCat === true;
+            kitten4Toggle.checked = res.pickcatKitten4 === true;
+            categoryListToggle.checked = res.pickcatCategoryList === true;
+            creationGridToggle.checked = res.pickcatCreationGrid === true;
+
+            let currentCursor = res.pickcatCursor || 'default';
+            cursorItems.forEach(item => {
+                if (item.dataset.val === currentCursor) item.classList.add('active');
+                else item.classList.remove('active');
+            });
+
+            const isSuffixOn = res.pickcat_enabled === true;
+            suffixEnableToggle.checked = isSuffixOn;
+            if (isSuffixOn) {
+                suffixSettingsArea.classList.remove('disabled-area');
+            } else {
+                suffixSettingsArea.classList.add('disabled-area');
+            }
+
+            suffixMode.value = res.pickcat_suffix_mode || 'line';
+            randomToggle.checked = res.pickcat_random === true;
+            
+            const suffixes = res.pickcat_suffixes_v2 || [{ text: '喵', enabled: true }];
+            suffixListEl.innerHTML = '';
+            suffixes.forEach((item, index) => {
+                const div = document.createElement('div');
+                div.className = 'suffix-item';
+                
+                const label = document.createElement('label');
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = item.enabled;
+                cb.addEventListener('change', (e) => {
+                    const isRandom = randomToggle.checked;
+                    const isChecked = e.target.checked;
+                    if (isChecked && !isRandom) suffixes.forEach((s, i) => { if (i !== index) s.enabled = false; });
+                    else if (!isChecked) {
+                        if (!suffixes.some((s, i) => i !== index && s.enabled)) { e.target.checked = true; return alert('请至少保留一个后缀'); }
+                    }
+                    suffixes[index].enabled = isChecked;
+                    chrome.storage.local.set({ [SUFFIXES_KEY]: suffixes });
+                    refreshPanelUI();
+                });
+                
+                const span = document.createElement('span');
+                span.textContent = item.text;
+                label.appendChild(cb);
+                label.appendChild(span);
+                
+                const delBtn = document.createElement('button');
+                delBtn.textContent = '×';
+                delBtn.style.cssText = 'background:none; border:none; color:#ef4444; font-size:16px; cursor:pointer;';
+                delBtn.onclick = () => {
+                    const wasEnabled = suffixes[index].enabled;
+                    suffixes.splice(index, 1);
+                    if (wasEnabled && suffixes.length > 0 && !suffixes.some(s => s.enabled)) suffixes[0].enabled = true;
+                    chrome.storage.local.set({ [SUFFIXES_KEY]: suffixes });
+                    refreshPanelUI();
+                };
+                
+                div.appendChild(label);
+                div.appendChild(delBtn);
+                suffixListEl.appendChild(div);
+            });
+
+            applyClaimLocks(res[CLAIMS_KEY] || {});
+        });
+    }
+    panelRefreshHook = refreshPanelUI;
+
+    function saveState(key, val, needsReload = false) {
+        chrome.storage.local.set({ [key]: val }, () => {
+            if (needsReload) loadAllConfigs();
+        });
+    }
+
+    maskToggle.addEventListener('change', (e) => saveState('pickcatMaskEnabled', e.target.checked, true));
+    glassSiteToggle.addEventListener('change', (e) => saveState('pickcatGlassSite', e.target.checked, true));
+    postPopupToggle.addEventListener('change', (e) => saveState('pickcatPostPopup', e.target.checked, true));
+    hideCatToggle.addEventListener('change', (e) => saveState('pickcatHideCat', e.target.checked, true));
+    kitten4Toggle.addEventListener('change', (e) => saveState('pickcatKitten4', e.target.checked, true));
+    categoryListToggle.addEventListener('change', (e) => saveState('pickcatCategoryList', e.target.checked, true));
+    creationGridToggle.addEventListener('change', (e) => saveState('pickcatCreationGrid', e.target.checked, true));
+    
+    suffixEnableToggle.addEventListener('change', (e) => {
+        const isChecked = e.target.checked;
+        if (isChecked) {
+            suffixSettingsArea.classList.remove('disabled-area');
+        } else {
+            suffixSettingsArea.classList.add('disabled-area');
+        }
+        saveState('pickcat_enabled', isChecked);
+    });
+    
+    randomToggle.addEventListener('change', (e) => saveState('pickcat_random', e.target.checked));
+    suffixMode.addEventListener('change', (e) => saveState('pickcat_suffix_mode', e.target.value));
+
+    saveBgBtn.addEventListener('click', () => {
+        if (bgInput.disabled) return alert('当前为本地图片，如需更换请先恢复默认');
+        chrome.storage.local.set({ pickcatBgUrl: bgInput.value.trim(), pickcatBgBase64: '' }, () => loadAllConfigs());
+    });
+    uploadBgBtn.addEventListener('click', () => bgFileUpload.click());
+    bgFileUpload.addEventListener('change', (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const img = new Image();
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                const MAX_WIDTH = 1920;
+                let width = img.width, height = img.height;
+                if (width > MAX_WIDTH) { height = Math.round((height * MAX_WIDTH) / width); width = MAX_WIDTH; }
+                canvas.width = width; canvas.height = height;
+                canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+                chrome.storage.local.set({ pickcatBgBase64: canvas.toDataURL('image/jpeg', 0.85), pickcatBgUrl: '' }, () => loadAllConfigs());
+            };
+            img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+    });
+    clearBgBtn.addEventListener('click', () => {
+        chrome.storage.local.set({ pickcatBgUrl: '', pickcatBgBase64: '' }, () => loadAllConfigs());
+    });
+
+    saveLogoBtn.addEventListener('click', () => {
+        if (logoInput.disabled) return alert('当前为本地图片，如需更换请先恢复默认');
+        chrome.storage.local.set({ pickcatLogo: logoInput.value.trim() }, () => loadAllConfigs());
+    });
+    uploadLogoBtn.addEventListener('click', () => logoFileUpload.click());
+    logoFileUpload.addEventListener('change', (e) => {
+        const file = e.target.files[0]; if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const img = new Image();
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                const MAX_WIDTH = 512;
+                let width = img.width, height = img.height;
+                if (width > MAX_WIDTH) { height = Math.round((height * MAX_WIDTH) / width); width = MAX_WIDTH; }
+                canvas.width = width; canvas.height = height;
+                canvas.getContext('2d').drawImage(img, 0, 0, width, height);
+                chrome.storage.local.set({ pickcatLogo: canvas.toDataURL('image/png') }, () => loadAllConfigs());
+            };
+            img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+    });
+    clearLogoBtn.addEventListener('click', () => {
+        chrome.storage.local.set({ pickcatLogo: '' }, () => loadAllConfigs());
+    });
+
+    cursorItems.forEach(item => {
+        item.addEventListener('click', () => {
+            const val = item.dataset.val;
+            if (val === 'custom') {
+                customCursorFile.click();
+            } else {
+                saveState('pickcatCursor', val, true);
+                cursorItems.forEach(i => i.classList.remove('active'));
+                item.classList.add('active');
+            }
+        });
+    });
+    
+    customCursorFile.addEventListener('change', (e) => {
+        const file = e.target.files[0]; 
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            const img = new Image();
+            img.onload = () => {
+                const canvas = document.createElement('canvas');
+                canvas.width = 32; canvas.height = 32;
+                canvas.getContext('2d').drawImage(img, 0, 0, 32, 32);
+                chrome.storage.local.set({ pickcatCustomCursor: canvas.toDataURL('image/png'), pickcatCursor: 'custom' }, () => {
+                    loadAllConfigs(); 
+                    refreshPanelUI();
+                });
+            };
+            img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+    });
+
+    addSuffixBtn.addEventListener('click', () => {
+        const text = newSuffixInput.value.trim();
+        if (!text) return;
+        chrome.storage.local.get([SUFFIXES_KEY, RANDOM_KEY], (res) => {
+            let suffixes = res[SUFFIXES_KEY] || [{ text: '喵', enabled: true }];
+            if (suffixes.some(s => s.text === text)) return alert('已存在该后缀');
+            if (!res[RANDOM_KEY]) suffixes.forEach(s => s.enabled = false);
+            suffixes.push({ text, enabled: true });
+            chrome.storage.local.set({ [SUFFIXES_KEY]: suffixes }, () => {
+                newSuffixInput.value = '';
+                refreshPanelUI();
+            });
+        });
+    });
+
+    // 重置：用面板内二次确认代替原生 confirm（原生对话框被浏览器「阻止此页面创建更多对话框」拦掉后就点不动了）
+    let resetTimer = 0;
+    const resetCancelBtn = shadow.getElementById('resetCancelBtn');
+
+    function disarmReset() {
+        clearTimeout(resetTimer);
+        resetTimer = 0;
+        resetAllBtn.textContent = '🔄 重置所有设置';
+        resetAllBtn.style.background = '#ef4444';
+        if (resetCancelBtn) resetCancelBtn.style.display = 'none';
+    }
+
+    resetAllBtn.addEventListener('click', () => {
+        if (!resetTimer) {
+            // 第一次点：进入待确认状态，5 秒内没确认就自动撤回
+            resetAllBtn.textContent = '⚠️ 再点一次，确认重置 Plus 设置';
+            resetAllBtn.style.background = '#b91c1c';
+            if (resetCancelBtn) resetCancelBtn.style.display = 'inline-block';
+            resetTimer = setTimeout(disarmReset, 5000);
+            return;
+        }
+
+        disarmReset();
+        chrome.storage.local.get(null, (items) => {
+            const keysToRemove = Object.keys(items).filter(k => k.startsWith('pickcat'));
+            chrome.storage.local.remove(keysToRemove, () => {
+                refreshPanelUI();
+                loadAllConfigs();
+                panel.classList.remove('open');
+            });
+        });
+    });
+
+    if (resetCancelBtn) {
+        resetCancelBtn.addEventListener('click', disarmReset);
+    }
+
+    refreshPanelUI();
+
+    // 创意工坊：挂到侧栏第 4 个标签（延后一帧，等模块常量初始化完）
+    setTimeout(() => {
+        try {
+            Workshop.mount(shadow);
+        } catch (e) {
+            console.warn('[pickcat] 工坊初始化失败：', e);
+        }
+    }, 0);
+}
+
+// ==========================================
+// 主程序：启动与初始化
+// ==========================================
+function loadAllConfigs(callback) {
+    chrome.storage.local.get([
+        'pickcatBgUrl', 'pickcatBgBase64', 'pickcatMaskEnabled', 'pickcatCursor', 'pickcatCustomCursor', 'pickcatLogo', 'pickcatGlassSite', 'pickcatPostPopup',
+        'pickcatHideCat', 'pickcatKitten4', 'pickcatCategoryList', 'pickcatCreationGrid', CLAIMS_KEY,
+        'pcr_luma_skin'
+    ], (res) => {
+        // 插件租约覆盖：只在内存里生效，不碰用户存的原始值
+        const claims = (res[CLAIMS_KEY] && typeof res[CLAIMS_KEY] === 'object') ? res[CLAIMS_KEY] : {};
+        const pick = (key, fallback) => claimedValue(claims, key, fallback);
+
+        config.hideCat = pick('pickcatHideCat', res.pickcatHideCat === true) === true;
+        config.kitten4 = pick('pickcatKitten4', res.pickcatKitten4 === true) === true;
+        config.categoryList = pick('pickcatCategoryList', res.pickcatCategoryList === true) === true;
+        config.creationGrid = pick('pickcatCreationGrid', res.pickcatCreationGrid === true) === true;
+
+        config.bgUrl = pick('pickcatBgUrl', res.pickcatBgUrl || '');
+        config.bgBase64 = pick('pickcatBgBase64', res.pickcatBgBase64 || '');
+        config.maskEnabled = pick('pickcatMaskEnabled', res.pickcatMaskEnabled === true) === true;
+        config.logo = pick('pickcatLogo', res.pickcatLogo || '');
+        config.glassSite = pick('pickcatGlassSite', res.pickcatGlassSite === true) === true;
+        config.postPopup = pick('pickcatPostPopup', res.pickcatPostPopup === true) === true;
+
+        applyBackground(config.bgUrl, config.bgBase64, config.maskEnabled);
+        applyLogo(config.logo);
+        applyGlassSite(config.glassSite, config.bgUrl, config.bgBase64);
+        applyPostPopup(config.postPopup);
+        
+        let cursorStyle = pick('pickcatCursor', res.pickcatCursor || 'default'); 
+        if (['style4', 'style5'].includes(cursorStyle)) cursorStyle = 'default';
+        const lumaOn = res.pcr_luma_skin === true || res.pcr_luma_skin === '1';
+        injectCursorStyle(cursorStyle, pick('pickcatCustomCursor', res.pickcatCustomCursor || ''), lumaOn);
+
+        applyHideCat(config.hideCat);
+        if (!config.kitten4) { removeKitten4(); removeKitten3(); }
+        injectKitten4();
+        injectKitten3();
+        transformCreationCards();
+        transformCategoriesToList();
+        
+        syncShadowTheme();
+        
+        if (callback) callback();
+    });
+}
+
+function syncShadowTheme() {
+    const host = document.getElementById('pickcat-settings-host');
+    if (!host) return;
+    if (isDarkMode()) {
+        host.classList.add('pickcat-dark');
+    } else {
+        host.classList.remove('pickcat-dark');
+    }
+    checkThemeModeHint();
+}
+
+// ★ 核心修复：判空保护，确保 body 存在才监听
+const themeObserver = new MutationObserver(() => {
+    syncShadowTheme();
+    loadAllConfigs();
+});
+if (document.documentElement) {
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+}
+if (document.body) {
+    themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+}
+
+function startApp() {
+    if (!document.body) { setTimeout(startApp, 50); return; }
+    
+    // 如果之前没监听到 body，这里补上
+    if (document.body && !themeObserver._bodyObserved) {
+        themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+        themeObserver._bodyObserved = true;
+    }
+
+    initDock();
+    initStaleRouteGuard();
+    initNoRouteAnimForPublish();
+    initSuffixModule(); 
+    processLinks();
+    loadAllConfigs();
+    createSettingsPanel(); 
+
+    const observer = new MutationObserver(() => { 
+        processLinks();
+        setTimeout(() => {
+            injectKitten4();
+            injectKitten3();
+            transformCreationCards(); 
+            transformCategoriesToList();
+            applyLogo(config.logo);
+        }, 100); 
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+}
+
+startApp();
+
+// 设置页「打开创意工坊」：把面板叫出来并停在工坊标签
+try {
+    chrome.runtime.onMessage.addListener((msg) => {
+        if (msg && msg.type === 'pickcat-open-workshop' && panelOpenWorkshop) {
+            try { panelOpenWorkshop(); } catch (e) { /* 面板未就绪时忽略 */ }
+        }
+    });
+} catch (e) { /* 扩展上下文失效时忽略 */ }
+
+// 系统亮/暗切换时，实时同步遮罩与设置面板配色（网站未显式声明主题时才生效）
+try {
+    const systemThemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSystemThemeChange = () => {
+        syncShadowTheme();
+        applyBackground(config.bgUrl, config.bgBase64, config.maskEnabled);
+        applyGlassSite(config.glassSite, config.bgUrl, config.bgBase64);
+    };
+    if (systemThemeQuery.addEventListener) {
+        systemThemeQuery.addEventListener('change', onSystemThemeChange);
+    } else if (systemThemeQuery.addListener) {
+        systemThemeQuery.addListener(onSystemThemeChange);
+    }
+} catch (e) { /* 环境不支持 matchMedia 时忽略 */ }
+
+chrome.storage.onChanged.addListener((changes) => {
+    if (
+        changes.pickcatBgUrl || changes.pickcatBgBase64 || changes.pickcatMaskEnabled || changes.pickcatLogo || changes.pickcatGlassSite || changes.pickcatPostPopup ||
+        changes.pickcatCursor || changes.pickcatCustomCursor || changes.pcr_luma_skin ||
+        changes.pickcatHideCat || changes.pickcatKitten4 || 
+        changes.pickcatCategoryList || changes.pickcatCreationGrid
+    ) { 
+        loadAllConfigs(); 
+    }
+});
+
+// ==========================================
+// 模块 6：创意工坊（主题 = 纯数据，插件 = 沙盒 code）
+// ==========================================
+const WS_STATE_KEY = 'pickcat_ws_state';
+const WS_DATA_PREFIX = 'pickcat_ws_data_';
+// 免责协议的版本号：内容有实质变化时 +1，所有用户会重新签一次
+const CONSENT_KEY = 'pickcat_ws_consent';
+const CONSENT_VERSION = 1;
+
+const WS_PERM_DEFS = {
+    'dom-read': { level: 'low', icon: '👀', label: '读取页面文字', desc: '只读当前页面的可见文字（用来取帖子正文）' },
+    'ui-interaction': { level: 'low', icon: '🧩', label: '添加界面元素', desc: '在你页面上加按钮和结果卡片，不会改动站点原有元素' },
+    'notify': { level: 'low', icon: '🔔', label: '弹出提示', desc: '右下角小提示，点一下就没' },
+    'clipboard-write': { level: 'mid', icon: '📋', label: '写入剪贴板', desc: '只能写，不能读你剪贴板里的其他内容' },
+    'storage': { level: 'mid', icon: '💾', label: '保存自己的配置', desc: '只写在插件自己的命名空间，读不到 PICKCAT 的其他设置' },
+    'network': { level: 'high', icon: '🌐', label: '联网', desc: '仅限清单里声明的域名，白名单之外的请求会被硬拦' }
+};
+
+const Workshop = (function () {
+    let shadow = null;
+    let els = {};
+    let catalog = [];
+    let state = { installed: {}, safeMode: false };
+    let pluginData = {};
+    let filterCat = 'all';
+    let keyword = '';
+    let pendingConfirm = null;
+
+    let frame = null;
+    let frameReady = false;
+    let sandboxTries = 0;
+    let sandboxRetryTimer = 0;
+    const SANDBOX_MAX_TRIES = 3;
+    let readyResolvers = [];
+    let cardSeq = 0;
+    let pageStyleInjected = false;
+
+    /* ---------------- 小工具 ---------------- */
+
+    function esc(s) {
+        return String(s == null ? '' : s)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function get(keys) {
+        return new Promise((resolve) => chrome.storage.local.get(keys, resolve));
+    }
+
+    function set(obj) {
+        return new Promise((resolve) => chrome.storage.local.set(obj, resolve));
+    }
+
+    function remove(keys) {
+        return new Promise((resolve) => chrome.storage.local.remove(keys, resolve));
+    }
+
+    function saveState() {
+        return set({ [WS_STATE_KEY]: state });
+    }
+
+    function savePluginData(id) {
+        return set({ [WS_DATA_PREFIX + id]: pluginData[id] || {} });
+    }
+
+    function toast(text, ms) {
+        let t = document.getElementById('pickcat-ws-toast');
+        if (!t) {
+            t = document.createElement('div');
+            t.id = 'pickcat-ws-toast';
+            t.style.cssText = 'position:fixed;bottom:34px;left:50%;transform:translate(-50%,14px);z-index:999998;' +
+                'background:rgba(24,24,32,.92);color:#fff;padding:10px 18px;border-radius:11px;font:600 13px/1.4 system-ui,sans-serif;' +
+                'box-shadow:0 10px 30px rgba(0,0,0,.35);border:1px solid rgba(255,255,255,.14);max-width:70vw;' +
+                'transition:opacity .25s ease, transform .25s ease;opacity:0;pointer-events:none;';
+            (document.body || document.documentElement).appendChild(t);
+        }
+        t.textContent = text;
+        t.style.opacity = '1';
+        t.style.transform = 'translate(-50%, 0)';
+        clearTimeout(t.__h);
+        t.__h = setTimeout(() => {
+            t.style.opacity = '0';
+            t.style.transform = 'translate(-50%, 14px)';
+        }, ms || 2600);
+    }
+
+    /* ---------------- 清单（内置 + 社区远程，零服务器：GitHub raw + jsDelivr 兜底） ---------------- */
+
+    // 源顺序很重要：raw.githubusercontent 的缓存只有 5 分钟，推完等一会儿就能拿到新的；
+    // jsDelivr 边缘缓存 12 小时（s-maxage=43200）且换 query 串也不刷新，只能靠 purge 工具，
+    // 所以它退到最后当兜底 —— raw 被墙的用户照样能用。
+    const CDN_BASES = [
+        'https://raw.githubusercontent.com/lszh2012/Pickcat-Plus/main/',
+        'https://raw.githubusercontent.com/lszh2012/Pickcat-Plus/master/',
+        'https://cdn.jsdelivr.net/gh/lszh2012/Pickcat-Plus@main/',
+        'https://fastly.jsdelivr.net/gh/lszh2012/Pickcat-Plus@main/',
+        'https://gcore.jsdelivr.net/gh/lszh2012/Pickcat-Plus@main/',
+        'https://testingcf.jsdelivr.net/gh/lszh2012/Pickcat-Plus@main/'
+    ];
+    // 手动「同步」时再加两个冷门镜像，尽量把最新内容捞回来
+    function cdnBases() {
+        return CDN_BASES.slice();
+    }
+    const CATALOG_CACHE_KEY = 'pickcat_ws_catalog_cache';
+    const REVOKED_CACHE_KEY = 'pickcat_ws_revoked';
+    const CATALOG_TTL = 24 * 60 * 60 * 1000;
+    const CATALOG_SOFT_TTL = 10 * 60 * 1000;
+    const CATALOG_LOCAL_TTL = 30 * 60 * 1000;
+    const REPO_URL = 'https://github.com/lszh2012/Pickcat-Plus';
+    const APPLY_KEYS = ['pickcatBgUrl', 'pickcatBgBase64', 'pickcatMaskEnabled', 'pickcatCursor', 'pickcatCustomCursor', 'pickcatLogo', 'pickcatGlassSite', 'pickcatPostPopup'];
+    const ID_RE = /^[a-z0-9][a-z0-9._-]{1,48}$/;
+    const PATH_RE = /^[A-Za-z0-9._\/-]+$/;
+    const HOST_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
+    let remoteMerged = 0;
+    let remoteSyncedAt = 0;
+    let remoteUpdated = '';
+    // 撤回表：id -> { reason, at }。命中即「不再运行 / 不再允许安装」。
+    // 这是「维护者只有周末能上电脑」这个约束下唯一的保险：撤一条只要改一行 JSON。
+    let revoked = {};
+    let revokedAt = 0;
+
+    function str(v, max) {
+        return String(v == null ? '' : v).slice(0, max);
+    }
+
+    // 解析插件要「接管」的设置项（claims）
+    function parseClaims(list) {
+        if (!Array.isArray(list)) return undefined;
+        const out = [];
+        const seen = {};
+        for (let i = 0; i < list.length && out.length < CLAIM_MAX; i++) {
+            const c = list[i];
+            if (!c || typeof c !== 'object') continue;
+            const key = str(c.key, 40);
+            if (!CLAIM_KEY_TYPES[key] || seen[key]) continue;
+            const v = claimValueOk(key, c.value);
+            if (v === undefined) continue;
+            seen[key] = 1;
+            out.push({ key: key, value: v, label: str(c.label, 60) || key, reason: str(c.reason, 80) });
+        }
+        return out.length ? out : undefined;
+    }
+
+    // 远程来的东西一律当不可信输入：字段白名单 + 长度上限 + 路径校验
+    function sanitizeItem(raw, base) {
+        if (!raw || typeof raw !== 'object') return null;
+        const id = str(raw.id, 50);
+        if (!ID_RE.test(id)) return null;
+        const type = raw.type === 'theme' ? 'theme' : (raw.type === 'plugin' ? 'plugin' : '');
+        if (!type) return null;
+
+        const trusted = TRUSTED_COMMUNITY_IDS.indexOf(id) >= 0;
+        const item = {
+            id: id,
+            type: type,
+            name: str(raw.name, 40) || id,
+            emoji: str(raw.emoji, 8) || '📦',
+            category: str(raw.category, 20) || 'other',
+            author: str(raw.author, 40) || '匿名',
+            version: str(raw.version, 20) || '1.0.0',
+            desc: str(raw.desc, 240),
+            // hidden：不在工坊列表里展示，只留给开发自测（已装的仍然会跑，
+            // 卸载后不会再出现在「已下架」区，因为它本来就没上架）
+            hidden: raw.hidden === true,
+            mode: (raw.mode === 'dark' || raw.mode === 'light') ? raw.mode : 'any',
+            // 社区条目永远不能自称「官方 / 已审核」；白名单里的官方示例除外
+            verified: trusted ? 'official' : 'unverified',
+            source: 'community',
+            trusted: trusted,
+            __base: base
+        };
+        const claims = parseClaims(raw.claims);
+        if (claims) item.claims = claims;
+
+        if (type === 'theme') {
+            const src = (raw.apply && typeof raw.apply === 'object') ? raw.apply : {};
+            const apply = {};
+            APPLY_KEYS.forEach((k) => {
+                if (src[k] === undefined || src[k] === null) return;
+                if (k === 'pickcatMaskEnabled') { apply[k] = src[k] === true; return; }
+                const v = str(src[k], k === 'pickcatBgBase64' ? 200000 : 20000);
+                if (v) apply[k] = v;
+            });
+            item.apply = apply;
+            if (typeof raw.cssFile === 'string' && raw.cssFile.length <= 200 &&
+                PATH_RE.test(raw.cssFile) && /\.css$/i.test(raw.cssFile) && raw.cssFile.indexOf('..') === -1) {
+                item.cssFile = raw.cssFile;
+            }
+            if (typeof raw.css === 'string' && raw.css.length <= 65536) item.css = raw.css;
+            // 主题至少要有一样「能看出效果」的东西：样式表，或 apply 里的设置项
+            // （官方示例 theme-neon 就是只有 apply、没有 CSS 的最简形态）
+            if (!item.cssFile && !item.css && !Object.keys(item.apply).length) return null;
+            item.htmlClass = (typeof raw.htmlClass === 'string' && /^[A-Za-z0-9_-]{1,60}$/.test(raw.htmlClass))
+                ? raw.htmlClass : ('pickcat-theme-' + String(id).replace(/^theme[-_]/i, ''));
+            return item;
+        }
+
+        // 插件
+        const perms = Array.isArray(raw.permissions) ? raw.permissions.filter((p) => WS_PERM_DEFS[p]) : [];
+        const hosts = Array.isArray(raw.hosts)
+            ? raw.hosts.filter((h) => typeof h === 'string' && HOST_RE.test(h)).slice(0, 12) : [];
+        if (perms.indexOf('network') !== -1 && !hosts.length) return null;   // 要联网必须给白名单
+        item.permissions = perms;
+        item.hosts = hosts;
+
+        const codePath = (typeof raw.entry === 'string' && PATH_RE.test(raw.entry) && /\.js$/i.test(raw.entry)) ? raw.entry
+            : (typeof raw.url === 'string' && PATH_RE.test(raw.url) && /\.js$/i.test(raw.url) ? raw.url : '');
+        if (!codePath || codePath.indexOf('..') !== -1) return null;
+        item.entry = codePath;
+        if (typeof raw.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(raw.sha256)) item.sha256 = raw.sha256.toLowerCase();
+
+        if (Array.isArray(raw.settings)) {
+            const TYPES = ['text', 'password', 'select', 'number', 'switch'];
+            const fields = raw.settings.filter((f) => f && ID_RE.test(str(f.key, 50))).slice(0, 12).map((f) => {
+                const type = TYPES.indexOf(f.type) >= 0 ? f.type : 'text';
+                const out = {
+                    key: str(f.key, 50),
+                    label: str(f.label, 40) || str(f.key, 50),
+                    type: type,
+                    placeholder: str(f.placeholder, 60),
+                    hint: str(f.hint, 80)
+                };
+                if (type === 'switch') {
+                    out.default = !!f.default;
+                } else if (type === 'number') {
+                    out.default = typeof f.default === 'number' ? f.default : 0;
+                    if (typeof f.min === 'number') out.min = f.min;
+                    if (typeof f.max === 'number') out.max = f.max;
+                } else if (type === 'select') {
+                    const opts = (Array.isArray(f.options) ? f.options : []).slice(0, 20).map((o) => {
+                        if (o && typeof o === 'object') {
+                            const value = str(o.value, 60);
+                            if (!value) return null;
+                            return { value: value, label: str(o.label, 40) || value };
+                        }
+                        const v = str(o, 60);
+                        return v ? v : null;
+                    }).filter(Boolean);
+                    if (!opts.length) return null;          // 没有可选项的 select 直接丢掉
+                    out.options = opts;
+                    out.default = str(f.default, 60) || (typeof opts[0] === 'object' ? opts[0].value : opts[0]);
+                } else {
+                    out.default = str(f.default, 300);
+                }
+                return out;
+            }).filter(Boolean);
+            if (fields.length) item.settings = fields;
+        }
+        return item;
+    }
+
+    // 绝对路径拼到条目自己的源上（内置用 chrome-extension://，社区用 jsDelivr）
+    function assetUrl(item, rel) {
+        if (!rel) return '';
+        if (item.__base) return item.__base + String(rel).replace(/^\.?\//, '');
+        return chrome.runtime.getURL(rel);
+    }
+
+    // 样式表的红线检查：CSS 也能干坏事（外链追踪、老 IE 的 expression 之类）
+    function cssProblem(css) {
+        if (!css) return '样式为空';
+        if (css.length > 65536) return '样式超过 64KB';
+        // 先去注释再查，否则注释里提一句 @import 就被误杀了
+        const body = css.replace(/\/\*[\s\S]*?\*\//g, '');
+        const banned = [/@import/i, /behavior\s*:/i, /expression\s*\(/i, /-moz-binding/i, /javascript\s*:/i, /<\/?script/i];
+        for (let i = 0; i < banned.length; i++) {
+            if (banned[i].test(body)) return '样式里含有被禁止的写法';
+        }
+        const urls = body.match(/url\(\s*['"]?[^)'"]*/gi) || [];
+        for (let i = 0; i < urls.length; i++) {
+            const v = urls[i].replace(/url\(\s*['"]?/i, '').trim();
+            if (!/^data:/i.test(v)) return '样式引用了外部资源';
+        }
+        return '';
+    }
+
+    async function fetchJson(url, ms) {
+        const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        const timer = setTimeout(() => { if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } } }, ms || 5000);
+        // raw.githubusercontent.com 的 max-age 是 300 秒，而且 GB 级代理/运营商可能缓存更久。
+        // 光靠 cache:'no-store' 不能 100% 保证拿到新内容，所以再拼一个时间戳把 URL 本身变掉。
+        const bust = /^https?:/i.test(url) ? (url + (url.indexOf('?') >= 0 ? '&' : '?') + '_pcb=' + Date.now()) : url;
+        try {
+            const res = await fetch(bust, ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return await res.json();
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    async function fetchCommunity() {
+        let lastErr = null;
+        const bases = cdnBases();
+        for (let i = 0; i < bases.length; i++) {
+            const base = bases[i];
+            try {
+                const json = await fetchJson(base + 'workshop/community.json', 8000);
+                const raw = Array.isArray(json && json.items) ? json.items : [];
+                return { items: raw.slice(0, 200), base: base, updated: str(json && json.updated, 40), local: 0 };
+            } catch (e) {
+                lastErr = e;
+                // 用 console.info 而不是 warn：源站偶尔抽风/超时属于正常降级，
+                // 用 warn 会被 Chrome 记进 chrome://extensions 的「错误」页，吓到用户。
+                const why = (e && e.name === 'AbortError') ? '请求超时' : ((e && e.message) || String(e));
+                console.info('[pickcat-workshop] 该源暂不可用，换下一个：' + base + '（' + why + '）');
+            }
+        }
+        // 六个源都挂了（或者仓库还没推上去）：退回扩展自带的 community.json，
+        // 这样刚装上的用户也能立刻看到社区主题，等 CDN 通了再自动换成最新的
+        try {
+            const res = await fetch(chrome.runtime.getURL('workshop/community.json'));
+            const json = await res.json();
+            const raw = Array.isArray(json && json.items) ? json.items : [];
+            console.info('[pickcat-workshop] 已回退到本地 community.json（' + raw.length + ' 条）');
+            return { items: raw.slice(0, 200), base: '', updated: str(json && json.updated, 40), local: 1 };
+        } catch (e) {
+            throw lastErr || e;
+        }
+    }
+
+    /* ---------------- 撤回表（revoked） ---------------- */
+
+    // 维护者把条目 id 写进 workshop/revoked.json，客户端最多 10 分钟就能停用它。
+    // 这是「事前审核」的替代品：宁可事后秒撤，也不让作者等一个周末。
+    function sanitizeRevoked(json) {
+        const out = {};
+        const src = (json && json.items && typeof json.items === 'object') ? json.items : {};
+        Object.keys(src).slice(0, 500).forEach((id) => {
+            if (!ID_RE.test(id)) return;
+            const v = src[id] || {};
+            out[id] = { reason: str(v.reason, 120) || '维护者已下架该条目', at: str(v.at, 40) };
+        });
+        return out;
+    }
+
+    async function fetchRevoked() {
+        const bases = cdnBases();
+        for (let i = 0; i < bases.length; i++) {
+            try {
+                const json = await fetchJson(bases[i] + 'workshop/revoked.json', 6000);
+                return { items: sanitizeRevoked(json), base: bases[i] };
+            } catch (e) { /* 没这个文件、或者这个源挂了，试下一个 */ }
+        }
+        try {
+            const res = await fetch(chrome.runtime.getURL('workshop/revoked.json'), { cache: 'no-store' });
+            if (!res.ok) return null;
+            return { items: sanitizeRevoked(await res.json()), base: 'local' };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    async function loadRevoked(force) {
+        if (!force) {
+            try {
+                const cached = (await get([REVOKED_CACHE_KEY]))[REVOKED_CACHE_KEY];
+                if (cached && cached.items) {
+                    revoked = cached.items;
+                    revokedAt = cached.at || 0;
+                }
+                if (cached && Date.now() - (cached.at || 0) < CATALOG_SOFT_TTL) return;
+            } catch (e) { /* 缓存坏了就当没有 */ }
+        }
+        const got = await fetchRevoked();
+        if (!got) return;   // 拉不到就沿用已有的，绝不因为网络问题把「下架」当成「恢复」
+        revoked = got.items;
+        revokedAt = Date.now();
+        try {
+            await set({ [REVOKED_CACHE_KEY]: { items: revoked, at: revokedAt } });
+        } catch (e) { /* ignore */ }
+        await enforceRevoked();
+    }
+
+    function isRevoked(id) {
+        return !!(revoked && revoked[id]);
+    }
+
+    // 已装的东西被撤回了：插件停用 + 清 UI，主题还原
+    async function enforceRevoked() {
+        if (!state.installed) return;
+        const hits = Object.keys(revoked || {}).filter((id) => state.installed[id]);
+        if (!hits.length) return;
+        let changed = false;
+        for (let i = 0; i < hits.length; i++) {
+            const id = hits[i];
+            const rec = state.installed[id] || {};
+            const info = revoked[id] || {};
+            if (rec.revoked) continue;
+            rec.revoked = true;
+            rec.revokeReason = info.reason || '维护者已下架该条目';
+            delete rec.enabled;
+            changed = true;
+            if (rec.type === 'plugin') {
+                removePluginUi(id);
+            }
+            toast('⛔「' + (rec.name || id) + '」已被下架：' + rec.revokeReason, 9000);
+        }
+        if (changed) {
+            await saveState();
+            render();
+        }
+    }
+
+    function applyCommunity(payload, builtinIds) {
+        const kept = catalog.filter((i) => i.source !== 'community');
+        const items = (payload.items || []).filter((i) => i && i.id && !builtinIds[i.id]);
+        catalog = kept.concat(items);
+        remoteMerged = items.length;
+        remoteSyncedAt = payload.at || 0;
+        remoteUpdated = payload.updated || '';
+    }
+
+    async function refreshCommunity(builtinIds) {
+        try {
+            const got = await fetchCommunity();
+            const builtin = builtinIds || {};
+            if (!builtinIds) {
+                catalog.forEach((i) => { if (i.source !== 'community') builtin[i.id] = 1; });
+            }
+            const items = [];
+            const seen = {};
+            got.items.forEach((raw) => {
+                const it = sanitizeItem(raw, got.base);
+                if (!it) {
+                    // 方便投稿者自查：坏条目会被静默丢掉，但控制台留个线索（info 不进错误页）
+                    console.info('[pickcat-workshop] 丢弃不合格的社区条目：', raw && raw.id, raw && (raw.cssFile || raw.entry));
+                    return;
+                }
+                if (seen[it.id] || builtin[it.id]) return;
+                seen[it.id] = 1;
+                items.push(it);
+            });
+            const payload = { at: Date.now(), base: got.base, updated: got.updated, local: got.local ? 1 : 0, items: items };
+            applyCommunity(payload, builtin);
+            await set({ [CATALOG_CACHE_KEY]: payload });
+            await loadRevoked(true);
+            render();
+            console.info('[pickcat-workshop] 社区清单：源=' + got.base + ' updated=' + (got.updated || '-') + ' 条目=' + items.length +
+                ' 已下架=' + Object.keys(revoked).length);
+            return 'ok';
+        } catch (e) {
+            console.info('[pickcat-workshop] 社区清单拉取失败：', e && e.message || e);
+            return 'fail';
+        }
+    }
+
+    async function loadCatalog() {
+        // 1) 内置清单：永远可用，社区挂了也不影响
+        try {
+            const res = await fetch(chrome.runtime.getURL('workshop/builtin.json'));
+            const json = await res.json();
+            catalog = (Array.isArray(json.items) ? json.items : []).map((i) => Object.assign({ source: 'builtin', __base: '' }, i));
+        } catch (e) {
+            catalog = [];
+            toast('工坊清单加载失败：' + (e && e.message || e));
+        }
+        const builtinIds = {};
+        catalog.forEach((i) => { builtinIds[i.id] = 1; });
+
+        // 2) 社区清单：先用缓存，过期再拉（拉失败就静默只有内置）
+        try {
+            const cached = (await get([CATALOG_CACHE_KEY]))[CATALOG_CACHE_KEY];
+            // 本地回退的缓存只信 30 分钟，之后就重试 CDN（万一只是网络抖动）
+            const ttl = cached && cached.local ? CATALOG_LOCAL_TTL : CATALOG_TTL;
+            if (cached && Array.isArray(cached.items) && Date.now() - (cached.at || 0) < ttl) {
+                const stamped = cached.items.map((i) => Object.assign({ at: cached.at }, i));
+                applyCommunity({ items: stamped, at: cached.at }, builtinIds);
+                loadRevoked(false);   // 撤回表先读缓存，过期了它自己会去拉
+                if (Date.now() - (cached.at || 0) > CATALOG_SOFT_TTL) refreshCommunity(builtinIds);
+                return;
+            }
+        } catch (e) { /* 缓存坏了就当没有 */ }
+
+        await refreshCommunity(builtinIds);
+    }
+
+    function itemById(id) {
+        return catalog.find((i) => i.id === id) || null;
+    }
+
+    function isInstalled(id) {
+        return !!(state.installed && state.installed[id]);
+    }
+
+    function runningCount() {
+        if (state.safeMode) return 0;
+        return Object.keys(state.installed).filter((id) => {
+            const rec = state.installed[id];
+            return rec.type === 'plugin' && rec.enabled !== false;
+        }).length;
+    }
+
+    /* ---------------- 渲染 ---------------- */
+
+    function matchFilter(item) {
+        if (filterCat === 'all') return true;
+        if (filterCat === 'theme') return item.type === 'theme';
+        if (filterCat === 'plugin') return item.type === 'plugin' && item.category !== 'ai';
+        if (filterCat === 'ai') return item.category === 'ai';
+        return true;
+    }
+
+    function matchKeyword(item) {
+        if (!keyword) return true;
+        const hay = [item.name, item.desc, item.author, item.category, (item.permissions || []).join(' ')].join(' ').toLowerCase();
+        return hay.indexOf(keyword.toLowerCase()) !== -1;
+    }
+
+    function badgeOf(item) {
+        // 注意：这里刻意不出现「官方」二字。PICKCAT Plus Pro Max 是第三方扩展，
+        // 在 PICKCAT 站内把「官方」等同于点猫官方，容易被读成冒充。
+        if (item.verified === 'official') return '<span class="ws-badge">✅ 内置</span>';
+        if (item.verified === 'reviewed') return '<span class="ws-badge">✅ 已审核</span>';
+        if (item.source === 'community') return '<span class="ws-badge warn">🌐 社区 · 未经审核</span>';
+        return '<span class="ws-badge warn">⚠️ 未审核</span>';
+    }
+
+    function permsTags(item) {
+        if (!item.permissions || !item.permissions.length) return '';
+        return item.permissions.map((p) => {
+            const d = WS_PERM_DEFS[p];
+            const high = d && d.level === 'high' ? ' danger' : '';
+            return `<span class="ws-tag${high}">${esc((d && d.icon) || '·')} ${esc(p)}</span>`;
+        }).join('');
+    }
+
+    function modeTag(item) {
+        const m = item.mode || 'any';
+        if (m === 'any') return '';
+        const cur = isDarkMode() ? 'dark' : 'light';
+        const mismatch = cur !== m;
+        const label = m === 'dark' ? '🌙 深色专用' : '☀️ 浅色专用';
+        const tip = mismatch ? '当前页面是' + (cur === 'dark' ? '深色' : '浅色') + '模式，与该条目推荐的模式不一致'
+            : '与当前页面配色匹配';
+        return `<span class="ws-tag${mismatch ? ' warn' : ''}" title="${esc(tip)}">${label}${mismatch ? ' · 不匹配' : ''}</span>`;
+    }
+
+    function claimTags(item) {
+        const n = (item.claims || []).length;
+        if (!n) return '';
+        return `<span class="ws-tag claim" title="安装后会接管你的 ${n} 项设置；卸载或点面板里的「释放」即恢复原值">🔒 接管 ${n} 项设置</span>`;
+    }
+
+    function cardHtml(item) {
+        const inst = isInstalled(item.id);
+        const rec = state.installed[item.id] || {};
+        const rv = revoked[item.id] || null;
+        // 没有 preview.bg 时，用主题自带的渐变直接画缩略图（零额外请求）
+        const gradBg = /gradient\(/i.test(String((item.apply || {}).pickcatBgUrl || '')) ? item.apply.pickcatBgUrl : '';
+        const previewBg = (item.preview && item.preview.bg) || gradBg;
+        const preview = previewBg ? `<div class="ws-preview" style="background:${esc(previewBg)}"></div>` : '';
+        const reportBtn = (item.source === 'community' && !rv)
+            ? `<button class="ws-btn" data-act="report" data-id="${esc(item.id)}" title="内容有问题？点这里去仓库举报（会打开一个预先填好的 Issue）">⚑</button>`
+            : '';
+
+        let actions = '';
+        if (rv) {
+            actions = `<button class="ws-btn" disabled title="维护者已下架该条目：${esc(rv.reason)}">⛔ 已下架</button>` +
+                (inst ? `<button class="ws-btn danger" data-act="uninstall" data-id="${esc(item.id)}">卸载</button>` : '');
+        } else if (item.__broken) {
+            actions = `<button class="ws-btn" disabled title="这个条目的文件已经被作者删除或改名，装不了；可以等作者修复或让作者重新投稿">⚠️ 资源缺失</button>`;
+        } else if (!inst) {
+            actions = `<button class="ws-btn primary" data-act="install" data-id="${esc(item.id)}">安装</button>` + reportBtn;
+        } else if (item.type === 'theme') {
+            actions = `<button class="ws-btn danger" data-act="uninstall" data-id="${esc(item.id)}">卸载</button>`;
+        } else {
+            const on = rec.enabled !== false;
+            if (rec.crashed) {
+                actions = `<button class="ws-btn primary" data-act="revive" data-id="${esc(item.id)}" title="它上次因为死循环或无响应被强制停用了；确认没问题的话点这里重启">⚡ 已停用 · 重试</button>` +
+                    `<button class="ws-btn danger" data-act="uninstall" data-id="${esc(item.id)}">卸载</button>`;
+            } else if (rec.needsConfirm) {
+                actions = `<button class="ws-btn primary" data-act="reconfirm" data-id="${esc(item.id)}" title="作者更新了代码，需要你重新确认它申请的权限">🔐 代码已更新 · 重新确认</button>` +
+                    `<button class="ws-btn danger" data-act="uninstall" data-id="${esc(item.id)}">卸载</button>`;
+            } else {
+                actions =
+                    `<button class="ws-btn" data-act="toggle" data-id="${esc(item.id)}">${on ? '停用' : '启用'}</button>` +
+                    (item.settings ? `<button class="ws-btn" data-act="gear" data-id="${esc(item.id)}">⚙</button>` : '') +
+                    reportBtn +
+                    `<button class="ws-btn danger" data-act="uninstall" data-id="${esc(item.id)}">卸载</button>`;
+            }
+        }
+
+        let settings = '';
+        if (inst && item.type === 'plugin' && item.settings) {
+            settings = `<div class="ws-settings" data-settings="${esc(item.id)}">` +
+                item.settings.map((f) => {
+                    const val = ((pluginData[item.id] || {}).settings || {})[f.key];
+                    const v = val !== undefined ? val : (f.default !== undefined ? f.default : '');
+                    const label = `<label>${esc(f.label || f.key)}</label>`;
+                    const hint = f.hint ? `<div class="ws-hint">${esc(f.hint)}</div>` : '';
+                    if (f.type === 'switch') {
+                        return `<label class="ws-switch-row"><input type="checkbox" data-field="${esc(f.key)}" data-kind="bool" ${v ? 'checked' : ''}><span>${esc(f.label || f.key)}</span></label>` + hint;
+                    }
+                    if (f.type === 'select') {
+                        const opts = (f.options || []).map((o) => {
+                            const ov = typeof o === 'object' ? o.value : o;
+                            const ol = typeof o === 'object' ? (o.label || o.value) : o;
+                            return `<option value="${esc(ov)}" ${String(v) === String(ov) ? 'selected' : ''}>${esc(ol)}</option>`;
+                        }).join('');
+                        return label + `<select data-field="${esc(f.key)}">${opts}</select>` + hint;
+                    }
+                    if (f.type === 'number') {
+                        return label + `<input type="number" data-field="${esc(f.key)}" value="${esc(v)}" ` +
+                            `min="${f.min !== undefined ? esc(f.min) : ''}" max="${f.max !== undefined ? esc(f.max) : ''}" ` +
+                            `placeholder="${esc(f.placeholder || '')}">` + hint;
+                    }
+                    return label + `<input type="${f.type === 'password' ? 'password' : 'text'}" data-field="${esc(f.key)}" ` +
+                        `value="${esc(v)}" placeholder="${esc(f.placeholder || '')}">` + hint;
+                }).join('') +
+                `<div class="ws-hint">填入后自动保存。Key 只存在本机 chrome.storage，不会上传到任何服务器。</div>` +
+                `</div>`;
+        }
+
+        return `<div class="ws-card${rv ? ' ws-card-revoked' : ''}" data-card="${esc(item.id)}">
+            <div class="ws-card-head">
+                <span class="ws-emoji">${esc(item.emoji || '📦')}</span>
+                <span class="ws-name">${esc(item.name)}</span>
+                ${rv ? '<span class="ws-badge warn">⛔ 已下架</span>' : badgeOf(item)}
+            </div>
+            <div class="ws-author">by ${esc(item.author || '匿名')}</div>
+            ${preview}
+            <div class="ws-desc">${esc(item.desc || '')}${rv ? '<br><strong>下架原因：' + esc(rv.reason) + '</strong>' : ''}</div>
+            <div class="ws-tags">${permsTags(item)}${modeTag(item)}${claimTags(item)}</div>
+            <div class="ws-actions">${actions}</div>
+            ${settings}
+        </div>`;
+    }
+
+    // 已安装但清单里已经没有的条目（作者下架 / 目录被删），留一张卡片让它能被卸载
+    function ghostHtml(id) {
+        const rec = state.installed[id] || {};
+        const kind = rec.type === 'plugin' ? '插件' : '主题';
+        return `<div class="ws-card" data-card="${esc(id)}">
+            <div class="ws-card-head">
+                <span class="ws-emoji">🗂</span>
+                <span class="ws-name">${esc(rec.name || id)}</span>
+                <span class="ws-badge warn">已下架</span>
+            </div>
+            <div class="ws-author">${esc(id)}</div>
+            <div class="ws-desc">这个${kind}已经不在清单里了，但本机还留着它写过的设置。卸载会把它们还原。</div>
+            <div class="ws-actions"><button class="ws-btn danger" data-act="uninstall" data-id="${esc(id)}">卸载</button></div>
+        </div>`;
+    }
+
+    function render() {
+        if (!els.grid) return;
+        const kw = keyword;
+        // hidden 的条目不在列表里露出（留作开发自测；已装的照常运行，卸载后也不会变成「已下架」）
+        const list = catalog.filter((i) => !i.hidden && matchFilter(i) && matchKeyword(i));
+        const ghosts = [];
+        if (!kw) {
+            const known = {};
+            catalog.forEach((i) => { known[i.id] = true; });
+            Object.keys(state.installed).forEach((id) => { if (!known[id]) ghosts.push(id); });
+        }
+        els.grid.innerHTML = (list.length || ghosts.length)
+            ? list.map(cardHtml).join('') + ghosts.map(ghostHtml).join('')
+            : '<div class="ws-empty">没找到匹配的条目<br>换个关键词试试？</div>';
+
+        const total = Object.keys(state.installed).length;
+        let line = `已安装 ${total} 个 · 运行中 ${runningCount()} 个`;
+        if (remoteMerged) {
+            const mins = remoteSyncedAt ? Math.max(0, Math.round((Date.now() - remoteSyncedAt) / 60000)) : -1;
+            line += ` · 🌐 社区 ${remoteMerged} 个` + (mins >= 0 ? `（${mins} 分钟前同步）` : '');
+            if (remoteUpdated) line += ` · 清单 ${String(remoteUpdated).slice(0, 16).replace('T', ' ')}`;
+        }
+        els.status.textContent = line;
+        els.safeMode.checked = !!state.safeMode;
+        const claimIds = catalog.filter((i) => i.claims && i.claims.length).map((i) => i.id).join(',') || '(无)';
+        console.info('[pickcat-workshop] 渲染：条目 ' + catalog.length + ' 个 · 带接管声明 ' + claimIds);
+
+        Array.prototype.forEach.call(els.chips.children, (c) => {
+            c.classList.toggle('active', c.dataset.filter === filterCat);
+        });
+    }
+
+    /* ---------------- 权限确认 ---------------- */
+
+    /* ---------- 免责协议（首次进工坊 / 首次装插件必须签） ---------- */
+    let consentPromise = null;
+    let consentModal = null;
+
+    function readConsent() {
+        return new Promise((resolve) => {
+            try {
+                chrome.storage.local.get([CONSENT_KEY], (res) => {
+                    if (chrome.runtime.lastError) return resolve(false);
+                    const c = (res && res[CONSENT_KEY]) || null;
+                    resolve(!!(c && c.v >= CONSENT_VERSION));
+                });
+            } catch (e) { resolve(false); }
+        });
+    }
+
+    function ensureConsent() {
+        // 同一次会话里多次调用只问一次
+        if (consentPromise) return consentPromise;
+        consentPromise = readConsent().then((ok) => {
+            if (ok) return true;
+            return new Promise((resolve) => showConsent(resolve));
+        }).then((ok) => {
+            consentPromise = null;
+            return ok;
+        });
+        return consentPromise;
+    }
+
+    function showConsent(done) {
+        if (consentModal) {
+            consentModal.__done = done;
+            consentModal.classList.add('open');
+            return;
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'ws-modal ws-consent';
+        wrap.innerHTML = `<div class="ws-modal-card" style="max-width:520px">
+            <h3 class="ws-modal-title">⚠️ 用之前，请先看一眼</h3>
+            <p class="ws-modal-sub">创意工坊里的主题和插件，来自<b>第三方作者</b>，不是点猫官方出品，也不是 PICKCAT Plus Pro Max 官方审核过的。请在理解下面几条之后再用。</p>
+            <div class="ws-perm-list">
+                <div class="ws-perm"><span>📦</span><span class="ws-perm-txt"><b>主题是纯数据</b><br>只是背景图和几条设置，不执行任何代码，风险极低。</span></div>
+                <div class="ws-perm"><span>📜</span><span class="ws-perm-txt"><b>插件是会跑的代码</b><br>它跑在隔离开的沙盒里，看不到你的账号、Cookie 和输入框内容，也读不到网页。</span></div>
+                <div class="ws-perm"><span>🛡</span><span class="ws-perm-txt"><b>我们挡得住什么</b><br>沙盒物理断网（联网只能走我们代发，且必须申报域名）；死循环 12 秒被强制掐掉；代码一改就要你重新确认；任意时刻可卸载，也能一键「安全模式」全停。</span></div>
+                <div class="ws-perm high"><span>⚠️</span><span class="ws-perm-txt"><b>我们挡不住什么</b><br>我们没有能力逐行人工审核。插件可以在<b>它申报的域名</b>范围内把内容发出去（比如你填的 API Key）。所以：只装你愿意相信的作者，别填你输不起的东西。</span></div>
+            </div>
+            <label class="ws-consent-check">
+                <input type="checkbox" id="wsConsentBox">
+                <span>我已阅读并理解以上内容，自愿承担使用第三方插件的风险。</span>
+            </label>
+            <div class="ws-modal-foot">
+                <button class="ws-btn" data-consent="no">先不用了</button>
+                <button class="ws-btn primary" data-consent="yes" id="wsConsentOk" disabled>同意并继续</button>
+            </div>
+        </div>`;
+        shadow.appendChild(wrap);
+        const box = wrap.querySelector('#wsConsentBox');
+        const okBtn = wrap.querySelector('#wsConsentOk');
+        box.addEventListener('change', () => { okBtn.disabled = !box.checked; });
+        wrap.addEventListener('click', (ev) => {
+            const act = ev.target && ev.target.dataset && ev.target.dataset.consent;
+            if (act !== 'yes' && act !== 'no') return;
+            if (act === 'yes' && !box.checked) return;
+            wrap.classList.remove('open');
+            box.checked = false;
+            okBtn.disabled = true;
+            if (act === 'yes') {
+                try {
+                    chrome.storage.local.set({ [CONSENT_KEY]: { v: CONSENT_VERSION, at: Date.now() } });
+                } catch (e) { /* 记不住就下次再问，不阻断使用 */ }
+            }
+            const fn = wrap.__done;
+            wrap.__done = null;
+            if (fn) fn(act === 'yes');
+        });
+        wrap.__done = done;
+        consentModal = wrap;
+        wrap.classList.add('open');
+    }
+
+    function ensureModal() {
+        if (els.modal) return els.modal;
+        const wrap = document.createElement('div');
+        wrap.className = 'ws-modal';
+        wrap.innerHTML = `<div class="ws-modal-card">
+            <h3 class="ws-modal-title"></h3>
+            <p class="ws-modal-sub"></p>
+            <div class="ws-perm-list"></div>
+            <div class="ws-modal-foot">
+                <button class="ws-btn" data-modal="cancel">取消</button>
+                <button class="ws-btn primary" data-modal="ok">信任并安装</button>
+            </div>
+        </div>`;
+        shadow.appendChild(wrap);
+        wrap.addEventListener('click', (ev) => {
+            const act = ev.target && ev.target.dataset && ev.target.dataset.modal;
+            if (!act) return;
+            wrap.classList.remove('open');
+            if (pendingConfirm) {
+                const fn = pendingConfirm;
+                pendingConfirm = null;
+                fn(act === 'ok');
+            }
+        });
+        els.modal = wrap;
+        els.modalTitle = wrap.querySelector('.ws-modal-title');
+        els.modalSub = wrap.querySelector('.ws-modal-sub');
+        els.modalList = wrap.querySelector('.ws-perm-list');
+        return wrap;
+    }
+
+    function confirmInstall(item) {
+        return ensureConsent().then((agree) => {
+            if (!agree) return false;
+            return new Promise((resolve) => {
+            const modal = ensureModal();
+            els.modalTitle.textContent = `安装「${item.name}」`;
+            els.modalSub.textContent = item.type === 'theme'
+                ? '这是一个主题包，纯数据、不含代码，会覆盖你当前的背景/指针设置（卸载时会还原）。'
+                : '这是一个功能插件，代码将运行在受限沙盒里。它申请了以下能力：';
+
+            const communityWarn = (item.source === 'community' && !item.trusted)
+                ? `<div class="ws-perm high"><span>🌐</span><span class="ws-perm-txt"><b>社区内容，非官方</b><br>来自社区作者「${esc(item.author)}」，我们只做了自动检查，没有人工逐行审核。出问题请在工坊里卸载。</span></div>`
+                : '';
+
+            // 非社区条目也把作者写出来（社区块里已经带了作者，不重复）
+            const authorBlock = ((item.source !== 'community' || item.trusted) && item.author)
+                ? `<div class="ws-perm"><span>✍️</span><span class="ws-perm-txt">作者：${esc(item.author)}</span></div>`
+                : '';
+
+            // 明暗模式不匹配提醒
+            let modeWarn = '';
+            if (item.mode === 'dark' || item.mode === 'light') {
+                const cur = isDarkMode() ? 'dark' : 'light';
+                if (cur !== item.mode) {
+                    modeWarn = `<div class="ws-perm high"><span>${item.mode === 'dark' ? '🌙' : '☀️'}</span>` +
+                        `<span class="ws-perm-txt"><b>配色可能不搭</b><br>你当前是${cur === 'dark' ? '深色' : '浅色'}模式，` +
+                        `这个条目是给${item.mode === 'dark' ? '深色' : '浅色'}模式做的。装上去可能看不清文字，照样能装。</span></div>`;
+                }
+            }
+
+            // 安装后会接管的设置项
+            const claimBlock = (item.claims || []).length
+                ? `<div class="ws-perm claim"><span>🔒</span><span class="ws-perm-txt"><b>安装后会被接管的设置（${item.claims.length} 项）</b><br>` +
+                  item.claims.map((c) => '· ' + esc(c.label) + (c.reason ? '（' + esc(c.reason) + '）' : '')).join('<br>') +
+                  '<br>原值不会被覆盖，卸载后自动恢复。</span></div>'
+                : '';
+
+            if (item.type === 'theme') {
+                els.modalList.innerHTML = authorBlock + communityWarn + modeWarn + claimBlock + '<div class="ws-perm"><span class="ws-perm-txt">🎨 修改背景图 / 遮罩 / 鼠标指针</span></div>';
+            } else {
+                const perms = (item.permissions || []).map((p) => {
+                    const d = WS_PERM_DEFS[p] || { level: 'low', icon: '·', label: p, desc: '' };
+                    const cls = d.level === 'high' ? ' high' : '';
+                    return `<div class="ws-perm${cls}"><span>${esc(d.icon)}</span>` +
+                        `<span class="ws-perm-txt"><b>${esc(d.label)}</b><br>${esc(d.desc)}</span></div>`;
+                }).join('');
+                const hosts = (item.hosts || []).length
+                    ? `<div class="ws-perm high"><span>🌐</span><span class="ws-perm-txt"><b>可访问的域名</b><br>${esc(item.hosts.join('、'))}</span></div>`
+                    : '';
+                els.modalList.innerHTML = authorBlock + communityWarn + modeWarn + claimBlock + perms + hosts;
+            }
+
+                    pendingConfirm = resolve;
+                    modal.classList.add('open');
+                });
+        });
+    }
+
+    /* ---------------- 主题皮肤（纯 CSS 皮肤包） ---------------- */
+
+    const SKIN_STYLE_ID = 'pickcat-ws-theme-style';
+    let skinCssCache = null;
+
+    function skinClassOf(item) {
+        return item && item.htmlClass ? item.htmlClass : 'pickcat-theme-' + String(item ? item.id : '').replace(/^theme[-_]/i, '');
+    }
+
+    function removeSkin() {
+        const styleTag = document.getElementById(SKIN_STYLE_ID);
+        if (styleTag) styleTag.remove();
+        const active = state.skin;
+        if (active && active.cls) document.documentElement.classList.remove(active.cls);
+        state.skin = null;
+        activeThemeMode = 'any';
+        activeThemeName = '';
+    }
+
+    async function fetchSkinCss(item) {
+        if (item.css) return String(item.css);
+        if (!item.cssFile) return '';
+        if (skinCssCache && skinCssCache.id === item.id) return skinCssCache.css;
+        const url = assetUrl(item, item.cssFile);
+        const res = await fetch(url, { cache: 'no-cache' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const raw = await res.text();
+        const bad = cssProblem(raw);
+        if (bad) throw new Error(bad);
+        // 防止样式表里塞 </style> 提前闭合标签
+        skinCssCache = { id: item.id, css: raw.replace(/<\/style/gi, '<\\/style') };
+        return skinCssCache.css;
+    }
+
+    async function applySkin(item) {
+        if (!item) return true;
+        // 只改设置、没有样式表的主题（如官方示例）也要记下配色倾向
+        activeThemeMode = item.mode || 'any';
+        activeThemeName = item.name || '';
+        themeModeWarned = false;
+        if (!item.css && !item.cssFile) return true;
+        let css = '';
+        try {
+            css = await fetchSkinCss(item);
+        } catch (e) {
+            console.warn('[pickcat] 主题样式加载失败：', e);
+            toast('「' + item.name + '」的样式表加载失败');
+            return false;
+        }
+        if (!css) return true;
+        removeSkin();
+        const styleTag = document.createElement('style');
+        styleTag.id = SKIN_STYLE_ID;
+        styleTag.textContent = css;
+        (document.head || document.documentElement).appendChild(styleTag);
+        const cls = skinClassOf(item);
+        document.documentElement.classList.add(cls);
+        state.skin = { id: item.id, cls: cls };
+        // 记住这套皮肤的配色倾向，供 syncShadowTheme 做「模式不搭」提醒
+        activeThemeMode = item.mode || 'any';
+        activeThemeName = item.name || '';
+        themeModeWarned = false;
+        return true;
+    }
+
+    /* ---------------- 安装 / 卸载 ---------------- */
+
+    // 把插件的 claims 登记进租约栈（后装的优先），不覆盖用户原值
+    async function pushClaims(item) {
+        if (!item.claims || !item.claims.length) return;
+        const res = await get([CLAIMS_KEY]);
+        const claims = (res[CLAIMS_KEY] && typeof res[CLAIMS_KEY] === 'object') ? res[CLAIMS_KEY] : {};
+        item.claims.forEach((c) => {
+            const arr = Array.isArray(claims[c.key]) ? claims[c.key].filter((x) => x && x.id !== item.id) : [];
+            if (arr.length >= CLAIM_MAX_PER_KEY) return;   // 抢的插件太多，这一项就不接了
+            arr.push({ id: item.id, name: item.name, value: c.value, label: c.label, at: Date.now() });
+            claims[c.key] = arr;
+        });
+        await set({ [CLAIMS_KEY]: claims });
+    }
+
+    // 撕掉某个插件的全部租约
+    async function dropClaims(id) {
+        const res = await get([CLAIMS_KEY]);
+        const claims = (res[CLAIMS_KEY] && typeof res[CLAIMS_KEY] === 'object') ? res[CLAIMS_KEY] : {};
+        let changed = false;
+        Object.keys(claims).forEach((k) => {
+            const arr = Array.isArray(claims[k]) ? claims[k] : [];
+            const next = arr.filter((x) => !(x && x.id === id));
+            if (next.length !== arr.length) {
+                changed = true;
+                if (next.length) claims[k] = next; else delete claims[k];
+            }
+        });
+        if (changed) await set({ [CLAIMS_KEY]: claims });
+    }
+
+    async function install(item) {
+        const ok = await confirmInstall(item);
+        if (!ok) return;
+
+        if (item.type === 'theme') {
+            const keys = Object.keys(item.apply || {});
+            const prevRes = await get(keys);
+            const prev = {};
+            keys.forEach((k) => { prev[k] = prevRes[k]; });
+            await set(item.apply || {});
+            const skinOk = await applySkin(item);
+            if (!skinOk) {
+                // 样式表 404 / 被删：标成「资源缺失」，卡片上直接提示，别让人反复点
+                item.__broken = true;
+                render();
+                // 样式表没加载 / 没过审：别把设置改到半截状态
+                const back = {};
+                Object.keys(prev).forEach((k) => { back[k] = prev[k] === undefined ? '' : prev[k]; });
+                if (Object.keys(back).length) await set(back);
+                loadAllConfigs();
+                return;
+            }
+            state.installed[item.id] = { type: 'theme', version: item.version, name: item.name, prev: prev, claimVer: item.version, at: Date.now() };
+        } else {
+            state.installed[item.id] = {
+                type: 'plugin',
+                version: item.version,
+                name: item.name,
+                enabled: true,
+                permissions: item.permissions || [],
+                hosts: item.hosts || [],
+                claimVer: item.version,
+                at: Date.now()
+            };
+            if (!pluginData[item.id]) {
+                const defaults = {};
+                (item.settings || []).forEach((f) => { if (f.default !== undefined) defaults[f.key] = f.default; });
+                pluginData[item.id] = { settings: defaults };
+                await savePluginData(item.id);
+            }
+        }
+
+        await pushClaims(item);
+        await saveState();
+        render();
+        loadAllConfigs();
+        if (panelRefreshHook) { try { panelRefreshHook(); } catch (e) { /* ignore */ } }
+        if (item.type === 'theme') {
+            toast(`已应用主题「${item.name}」`);
+        } else {
+            toast(`已安装「${item.name}」`);
+            await runPlugins();
+        }
+    }
+
+    // 作者更新了代码：重新走一遍「权限确认」，确认后放行新指纹
+    async function reconfirm(item) {
+        const ok = await confirmInstall(item);
+        if (!ok) return;
+        const rec = state.installed[item.id];
+        if (!rec) return;
+        rec.needsConfirm = false;
+        if (rec.newHash) { rec.codeHash = rec.newHash; delete rec.newHash; }
+        await saveState();
+        render();
+        toast('已确认「' + item.name + '」的新版本，插件马上就绪');
+        runPlugins();
+    }
+
+    async function uninstall(id) {
+        const item = itemById(id);
+        const rec = state.installed[id];
+        if (!rec) return;
+
+        if (rec.type === 'theme') {
+            const prev = rec.prev || {};
+            const patch = {};
+            Object.keys(prev).forEach((k) => { patch[k] = prev[k] === undefined ? '' : prev[k]; });
+            if (Object.keys(patch).length) await set(patch);
+            if (state.skin && state.skin.id === id) removeSkin();
+            loadAllConfigs();
+        } else {
+            sendToSandbox({ type: 'stop', payload: { id: id } });
+            removePluginUi(id);
+            await remove([WS_DATA_PREFIX + id]);
+            delete pluginData[id];
+        }
+
+        await dropClaims(id);
+        delete state.installed[id];
+        await saveState();
+        render();
+        loadAllConfigs();
+        if (panelRefreshHook) { try { panelRefreshHook(); } catch (e) { /* ignore */ } }
+        toast(`已卸载「${item ? item.name : id}」`);
+    }
+
+    async function togglePlugin(id) {
+        const rec = state.installed[id];
+        if (!rec) return;
+        rec.enabled = rec.enabled === false;
+        await saveState();
+        render();
+        if (rec.enabled === false) {
+            sendToSandbox({ type: 'stop', payload: { id: id } });
+            removePluginUi(id);
+            toast('已停用，刷新页面后彻底消失');
+        } else {
+            await runPlugins();
+            toast('已启用');
+        }
+    }
+
+    async function setSafeMode(on) {
+        state.safeMode = !!on;
+        await saveState();
+        if (state.safeMode) {
+            Object.keys(state.installed).forEach((id) => {
+                if (state.installed[id].type === 'plugin') {
+                    sendToSandbox({ type: 'stop', payload: { id: id } });
+                    removePluginUi(id);
+                }
+            });
+            toast('⛑ 安全模式已开启，所有插件已停用');
+            // 安全模式 = 一键把所有权还给你：撕掉全部设置租约
+            await set({ [CLAIMS_KEY]: {} });
+            loadAllConfigs();
+            if (panelRefreshHook) { try { panelRefreshHook(); } catch (e) { /* ignore */ } }
+        } else {
+            toast('安全模式已关闭');
+            await runPlugins();
+        }
+        render();
+    }
+
+    /* ---------------- 沙盒通信 ---------------- */
+
+    function ensureSandbox() {
+        // iframe 有可能被页面的重渲染弄掉（body 被换掉 / 别的扩展开清节点），
+        // 这时它还在变量里，但已经脱离文档、永远不会再发 ready。
+        if (frame && (!frame.isConnected || !frame.contentWindow)) {
+            try { frame.remove(); } catch (e) { /* ignore */ }
+            frame = null;
+            frameReady = false;
+        }
+        if (frame && frameReady) return Promise.resolve();
+        if (!frame) {
+            frame = document.createElement('iframe');
+            frame.id = 'pickcat-sandbox-frame';
+            frame.src = chrome.runtime.getURL('sandbox.html');
+            frame.setAttribute('aria-hidden', 'true');
+            frame.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;border:0;opacity:0;pointer-events:none;';
+            (document.body || document.documentElement).appendChild(frame);
+        }
+        return new Promise((resolve) => {
+            readyResolvers.push(resolve);
+            setTimeout(() => {
+                if (!frameReady) {
+                    const i = readyResolvers.indexOf(resolve);
+                    if (i !== -1) readyResolvers.splice(i, 1);
+                    try {
+                        if (frame && frame.parentNode) frame.parentNode.removeChild(frame);
+                    } catch (e) { /* ignore */ }
+                    frame = null;
+                    frameReady = false;
+                    resolve();
+                }
+            }, 6000);
+        });
+    }
+
+    function sendToSandbox(msg) {
+        if (!frame || !frame.contentWindow) return;
+        try {
+            frame.contentWindow.postMessage(Object.assign({ __pickcat: 1 }, msg), '*');
+        } catch (e) { /* 忽略 */ }
+    }
+
+    function replyCall(id, ok, data) {
+        sendToSandbox({ type: 'call-reply', id: id, ok: ok, data: data });
+    }
+
+    window.addEventListener('message', (ev) => {
+        const d = ev.data;
+        if (!d || d.__pickcat !== 1) return;
+        // 只接受我们自己那个 iframe 发来的消息，防止页面脚本伪造信封调用宿主能力
+        if (!frame || !frame.contentWindow || ev.source !== frame.contentWindow) return;
+
+        if (d.type === 'ready') {
+            const self = d.self || {};
+            console.log('[pickcat] 沙盒就绪：origin=' + self.origin + ' canEval=' + self.canEval + ' 已拦截网络 API=' + JSON.stringify(self.stubbedNet || []));
+            if (self.netLeaked && self.netLeaked.length) {
+                console.warn('[pickcat] 以下网络 API 的隔离桩未生效：' + self.netLeaked.join(', '));
+            }
+            frameReady = true;
+            readyResolvers.splice(0).forEach((fn) => fn());
+            return;
+        }
+        if (d.type === 'call') {
+            try {
+                const result = handleCall(d.method, d.args || {}, d.pluginId);
+                if (result && typeof result.then === 'function') {
+                    result.then((r) => replyCall(d.id, true, r)).catch((e) => replyCall(d.id, false, { error: String(e && e.message || e) }));
+                } else {
+                    replyCall(d.id, true, result);
+                }
+            } catch (e) {
+                replyCall(d.id, false, { error: String(e && e.message || e) });
+            }
+            return;
+        }
+        if (d.type === 'log') {
+            const p = d.payload || {};
+            if (p.level === 'error') console.error('[pickcat-plugin:' + p.pluginId + ']', p.text);
+            else console.log('[pickcat-plugin:' + p.pluginId + ']', p.text);
+            return;
+        }
+        if (d.type === 'plugin-unloaded') {
+            removePluginUi((d.payload || {}).id);
+            return;
+        }
+
+        if (d.type === 'crashed') {
+            const p = d.payload || {};
+            const ids = (p.ids && p.ids.length) ? p.ids : (p.id ? [p.id] : []);
+            let touched = false;
+            ids.forEach(function (id) {
+                const rec = state.installed[id];
+                if (!rec) return;
+                rec.crashed = true;
+                rec.crashReason = p.reason || '无响应';
+                delete rec.enabled;
+                touched = true;
+                const item = itemById(id);
+                toast('⚡「' + (item ? item.name : id) + '」无响应，已强制停用：' + (rec.crashReason || '') +
+                    '。页面没事，可以在这儿点「重试」。', 9000);
+                removePluginUi(id);
+            });
+            if (!touched) return;
+            saveState();
+            render();
+            return;
+        }
+
+        if (d.type === 'worker-failed') {
+            console.warn('[pickcat-workshop] 插件运行时启动失败：' + ((d.payload || {}).error || ''));
+            return;
+        }
+    });
+
+    // 用户点「重试」：清掉卡死标记，重建 Worker，重新跑一遍
+    async function revivePlugin(id) {
+        const rec = state.installed[id];
+        if (!rec) return;
+        delete rec.crashed;
+        delete rec.crashReason;
+        await saveState();
+        sendToSandbox({ type: 'revive' });
+        render();
+        toast('正在重启「' + (itemById(id) ? itemById(id).name : id) + '」…');
+        setTimeout(function () { runPlugins(); }, 300);
+    }
+
+    // 举报：不搞自己的服务器，直接开一个预填好的 GitHub Issue。
+    // 好处是「举报」这件事本身也是公开、可追溯的，谁都能看见。
+    function reportItem(item) {
+        const title = '[举报] ' + item.id;
+        const body = [
+            '### 举报的条目',
+            '',
+            '`' + item.id + '`　（' + (item.name || '') + ' · ' + (item.type === 'theme' ? '主题' : '插件') + ' · by ' + (item.author || '匿名') + '）',
+            '',
+            '### 问题类型',
+            '',
+            '- [ ] 看起来在骗人（诱导输入密码 / Key 等）',
+            '- [ ] 页面显示异常 / 挡不住内容',
+            '- [ ] 内容不适合出现在这里',
+            '- [ ] 其他',
+            '',
+            '### 具体描述',
+            '',
+            '（在这里写清楚你看到了什么；有截图的话可以直接把图拖进来）',
+            '',
+            '### 你的浏览器',
+            '',
+            navigator.userAgent
+        ].join('\n');
+        const url = REPO_URL + '/issues/new?labels=report&title=' + encodeURIComponent(title) + '&body=' + encodeURIComponent(body);
+        try {
+            window.open(url, '_blank', 'noopener');
+        } catch (e) {
+            copyText(url);
+            toast('已复制举报链接，粘贴到浏览器打开就行');
+        }
+    }
+
+    const NEED_PERM = {
+        getPostContent: 'dom-read',
+        addInteractionButton: 'ui-interaction',
+        showCard: 'ui-interaction',
+        updateCard: 'ui-interaction',
+        closeCard: 'ui-interaction',
+        showToast: 'notify',
+        copy: 'clipboard-write',
+        'storage.set': 'storage',
+        fetch: 'network'
+    };
+
+    // 插件消息配额：单插件每秒最多 60 条，防止恶意插件刷爆宿主
+    const MSG_QUOTA = 60;
+    const msgBuckets = new Map();   // pluginId -> { t, n }
+    function checkQuota(pluginId) {
+        const now = Date.now();
+        let b = msgBuckets.get(pluginId);
+        if (!b || now - b.t > 1000) { b = { t: now, n: 0 }; msgBuckets.set(pluginId, b); }
+        b.n++;
+        if (b.n > MSG_QUOTA) {
+            throw new Error('调用太频繁（超过 ' + MSG_QUOTA + ' 次/秒），已限流');
+        }
+    }
+
+    // 宿主侧再判一遍 hosts 白名单：沙盒里的判断不能当安全依据
+    function hostAllowed(hosts, url) {
+        let u;
+        try { u = new URL(String(url)); } catch (e) { return false; }
+        if (u.protocol !== 'https:') return false;
+        const host = u.hostname.toLowerCase();
+        return (hosts || []).some((h) => {
+            h = String(h).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/^\*\./, '');
+            return host === h || host.slice(-(h.length + 1)) === '.' + h;
+        });
+    }
+
+    // 唯一的网络出口：交给 background service worker
+    function proxyFetch(pluginId, args) {
+        const rec = state.installed[pluginId];
+        if (!hostAllowed(rec.hosts, args && args.url)) {
+            return Promise.reject(new Error('域名不在该插件的 hosts 白名单内，请求已被拦截'));
+        }
+        return new Promise((resolve, reject) => {
+            let done = false;
+            const timer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                reject(new Error('网络请求超时'));
+            }, 32000);
+            try {
+                chrome.runtime.sendMessage({
+                    type: 'pickcat-net',
+                    payload: {
+                        url: args.url,
+                        method: args.method || 'GET',
+                        headers: args.headers || {},
+                        body: args.body
+                    }
+                }, (res) => {
+                    if (done) return;
+                    done = true;
+                    clearTimeout(timer);
+                    const err = chrome.runtime.lastError;
+                    if (err) { reject(new Error('网络通道不可用：' + err.message)); return; }
+                    resolve(res || { ok: false, error: '没有拿到响应' });
+                });
+            } catch (e) {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                reject(new Error('网络通道不可用：' + ((e && e.message) || e)));
+            }
+        });
+    }
+
+    function handleCall(method, args, pluginId) {
+        const rec = state.installed[pluginId];
+        if (!rec || rec.type !== 'plugin') throw new Error('插件 ' + pluginId + ' 未安装或已停用');
+        checkQuota(pluginId);
+        const need = NEED_PERM[method];
+        if (need && (rec.permissions || []).indexOf(need) === -1) {
+            throw new Error('插件没有申请「' + need + '」权限，调用被拒绝');
+        }
+
+        switch (method) {
+            case 'fetch': return proxyFetch(pluginId, args || {});
+            case 'getPostContent': return getPostContent();
+            case 'addInteractionButton': return addButton(pluginId, args);
+            case 'removeInteractionButton': removeButton(args.buttonId); return true;
+            case 'showCard': return showCard(args, pluginId);
+            case 'updateCard': updateCard(args.cardId, args.text); return true;
+            case 'closeCard': closeCard(args.cardId); return true;
+            case 'showToast': toast(args.text); return true;
+            case 'copy': return copyText(args.text);
+            case 'storage.set': return saveStorage(pluginId, args.key, args.value);
+            default: throw new Error('未知的调用：' + method);
+        }
+    }
+
+    /* ---------------- 插件能用到的能力实现 ---------------- */
+
+    function getPostContent() {
+        const pick = (sels) => {
+            for (const s of sels) {
+                const el = document.querySelector(s);
+                if (el && el.innerText && el.innerText.trim().length > 60) return el;
+            }
+            return null;
+        };
+        const h1 = document.querySelector('h1');
+        let title = (h1 && h1.innerText ? h1.innerText : '').trim();
+        if (!title) title = (document.title || '').replace(/\s*[-|｜—].*$/, '').trim();
+
+        const box = pick(['article', 'main', '[class*="prose"]', '[class*="markdown"]', '[class*="post-content"]', '[class*="postContent"]', '[class*="detail"]']);
+        const raw = box ? box.innerText : (document.body ? document.body.innerText : '');
+        const text = String(raw || '').split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
+        return { title: title, text: text.slice(0, 12000), url: location.href };
+    }
+
+    function ensurePageStyle() {
+        if (pageStyleInjected) return;
+        pageStyleInjected = true;
+        const st = document.createElement('style');
+        st.id = 'pickcat-ws-style';
+        st.textContent = `
+            #pickcat-plugin-bar { position: fixed; left: 18px; bottom: 96px; z-index: 999990; display: flex; flex-direction: column; gap: 8px; }
+            #pickcat-plugin-bar .ws-pbtn { display: flex; align-items: center; gap: 6px; padding: 10px 16px; border-radius: 999px;
+                border: 1px solid rgba(255,255,255,.45); background: linear-gradient(180deg, rgba(255,255,255,0.42), rgba(255,255,255,0.20));
+                color: #22304a; font: 600 13px/1 -apple-system, system-ui, sans-serif;
+                cursor: pointer; box-shadow: inset 0 1px 0 rgba(255,255,255,0.7), 0 10px 28px rgba(15,20,40,0.22);
+                backdrop-filter: blur(22px) saturate(170%); -webkit-backdrop-filter: blur(22px) saturate(170%);
+                transition: transform .3s cubic-bezier(0.34,1.56,0.64,1), background .25s, box-shadow .3s; }
+            #pickcat-plugin-bar .ws-pbtn:hover { transform: translateY(-2px) scale(1.03); background: linear-gradient(180deg, rgba(99,102,241,0.85), rgba(79,70,229,0.9)); color: #fff; box-shadow: inset 0 1px 0 rgba(255,255,255,0.4), 0 14px 34px rgba(79,70,229,0.4); }
+            .pickcat-ws-card { position: fixed; right: 22px; bottom: 90px; z-index: 999991; width: 340px; max-height: 68vh;
+                display: flex; flex-direction: column; background: linear-gradient(180deg, rgba(255,255,255,0.62), rgba(255,255,255,0.36));
+                color: #1f2937; border: 1px solid rgba(255,255,255,0.5);
+                border-radius: 22px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.7), inset 0 0 0 1px rgba(255,255,255,0.14), 0 24px 60px rgba(15,20,40,0.3);
+                backdrop-filter: blur(30px) saturate(175%); -webkit-backdrop-filter: blur(30px) saturate(175%);
+                font: 13px/1.6 -apple-system, system-ui, sans-serif; overflow: hidden; }
+            .pickcat-ws-card .ws-ch { display: flex; align-items: center; gap: 8px; padding: 11px 12px; border-bottom: 1px solid rgba(15,20,40,.08); }
+            .pickcat-ws-card .ws-ct { flex: 1; font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .pickcat-ws-card .ws-cx { border: 0; background: transparent; color: #64748b; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
+            .pickcat-ws-card .ws-cb { padding: 12px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+            .pickcat-ws-card .ws-cb::-webkit-scrollbar { width: 10px; }
+            .pickcat-ws-card .ws-cb::-webkit-scrollbar-track { background: transparent; }
+            .pickcat-ws-card .ws-cb::-webkit-scrollbar-thumb { background-color: rgba(15,20,40,.18);
+                border-radius: 999px; border: 3px solid transparent; background-clip: content-box; }
+            .pickcat-ws-card .ws-cb:hover::-webkit-scrollbar-thumb { background-color: rgba(15,20,40,.34); background-clip: content-box; }
+            .pickcat-ws-card .ws-cf { display: flex; gap: 8px; padding: 8px 12px 12px; }
+            .pickcat-ws-card .ws-cf button { flex: 1; padding: 8px; border-radius: 9px; border: 1px solid rgba(15,20,40,.14);
+                background: rgba(255,255,255,0.28); color: #374151; font: 600 12px -apple-system, system-ui, sans-serif; cursor: pointer;
+                box-shadow: inset 0 1px 0 rgba(255,255,255,0.5); backdrop-filter: blur(10px);
+                transition: transform .25s cubic-bezier(0.34,1.56,0.64,1), border-color .2s, color .2s, background .2s; }
+            .pickcat-ws-card .ws-cf button:hover { border-color: #6366f1; color: #4F46E5; background: rgba(255,255,255,0.45); transform: translateY(-1px); }
+            .pickcat-ws-card.loading .ws-cb::after { content: ''; display: inline-block; width: 9px; height: 9px; margin-left: 6px;
+                border-radius: 50%; border: 2px solid rgba(79,70,229,.3); border-top-color: #4F46E5; animation: pickcat-spin .8s linear infinite; }
+            @keyframes pickcat-spin { to { transform: rotate(360deg); } }
+        `;
+        (document.head || document.documentElement).appendChild(st);
+    }
+
+    function ensureBar() {
+        let bar = document.getElementById('pickcat-plugin-bar');
+        if (!bar) {
+            ensurePageStyle();
+            bar = document.createElement('div');
+            bar.id = 'pickcat-plugin-bar';
+            (document.body || document.documentElement).appendChild(bar);
+        }
+        return bar;
+    }
+
+    function addButton(pluginId, args) {
+        const bar = ensureBar();
+        if (bar.querySelector(`[data-btn="${CSS.escape(args.buttonId)}"]`)) return true;
+        const b = document.createElement('button');
+        b.className = 'ws-pbtn';
+        b.dataset.btn = args.buttonId;
+        b.dataset.plugin = pluginId;
+        const icon = document.createElement('span');
+        icon.textContent = args.icon || '✨';
+        const label = document.createElement('span');
+        label.textContent = args.label || '插件';
+        b.appendChild(icon);
+        b.appendChild(label);
+        b.addEventListener('click', () => {
+            sendToSandbox({ type: 'event', payload: { name: 'button-click', buttonId: args.buttonId } });
+        });
+        bar.appendChild(b);
+        return true;
+    }
+
+    function removeButton(buttonId) {
+        const el = document.querySelector(`#pickcat-plugin-bar [data-btn="${CSS.escape(buttonId)}"]`);
+        if (el) el.remove();
+        const bar = document.getElementById('pickcat-plugin-bar');
+        if (bar && !bar.children.length) bar.remove();
+    }
+
+    function removePluginUi(pluginId) {
+        const bar = document.getElementById('pickcat-plugin-bar');
+        if (bar) {
+            Array.prototype.slice.call(bar.querySelectorAll('[data-plugin]')).forEach((b) => {
+                if (b.dataset.plugin === pluginId) b.remove();
+            });
+            if (!bar.children.length) bar.remove();
+        }
+        Array.prototype.slice.call(document.querySelectorAll('.pickcat-ws-card[data-plugin="' + CSS.escape(pluginId) + '"]')).forEach((c) => c.remove());
+    }
+
+    function showCard(args, pluginId) {
+        ensurePageStyle();
+        const id = 'pickcat-ws-card-' + (++cardSeq);
+        const el = document.createElement('div');
+        el.className = 'pickcat-ws-card' + (args.loading ? ' loading' : '');
+        el.id = id;
+        if (pluginId) el.dataset.plugin = pluginId;
+        el.innerHTML = '<div class="ws-ch"><span class="ws-ct"></span><button class="ws-cx" title="关闭">×</button></div>' +
+            '<div class="ws-cb"></div><div class="ws-cf"><button class="ws-copy">复制</button></div>';
+        el.querySelector('.ws-ct').textContent = args.title || '插件输出';
+        el.querySelector('.ws-cb').textContent = args.text || '';
+        el.querySelector('.ws-cx').addEventListener('click', () => el.remove());
+        el.querySelector('.ws-copy').addEventListener('click', () => {
+            copyText(el.querySelector('.ws-cb').textContent || '').then(() => toast('已复制'));
+        });
+        (document.body || document.documentElement).appendChild(el);
+        return id;
+    }
+
+    function updateCard(cardId, text) {
+        const el = document.getElementById(cardId);
+        if (!el) return;
+        el.classList.remove('loading');
+        el.querySelector('.ws-cb').textContent = text;
+    }
+
+    function closeCard(cardId) {
+        const el = document.getElementById(cardId);
+        if (el) el.remove();
+    }
+
+    function copyText(text) {
+        const done = () => toast('已复制到剪贴板');
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+        }
+        return Promise.resolve(fallbackCopy(text, done));
+    }
+
+    function fallbackCopy(text, done) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) { toast('复制失败，请手动选中复制'); }
+        ta.remove();
+    }
+
+    function saveStorage(pluginId, key, value) {
+        if (!pluginData[pluginId]) pluginData[pluginId] = {};
+        pluginData[pluginId][key] = value;
+        return savePluginData(pluginId).then(() => true);
+    }
+
+    /* ---------------- 启动插件 ---------------- */
+
+    async function sha256Hex(text) {
+        try {
+            if (!(window.crypto && window.crypto.subtle && window.TextEncoder)) return '';
+            const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+            return Array.prototype.map.call(new Uint8Array(buf), (b) => ('00' + b.toString(16)).slice(-2)).join('');
+        } catch (e) {
+            return '';
+        }
+    }
+
+    async function loadPluginCode(item) {
+        let url = '';
+        if (item.entry) url = assetUrl(item, item.entry);
+        else if (item.url) url = assetUrl(item, item.url);
+        if (!url) throw new Error('该插件没有代码入口');
+
+        const res = await fetch(url, { cache: 'no-cache' });
+        if (!res.ok) throw new Error('读取插件代码失败：' + res.status);
+        const code = await res.text();
+        if (!code || code.length > 200 * 1024) throw new Error('插件代码为空或超过 200KB');
+
+        // 社区插件带 sha256 时必须对得上，防止 CDN 上的内容被换掉
+        if (item.sha256) {
+            const got = await sha256Hex(code);
+            if (!got) throw new Error('本环境不支持指纹校验，已拒绝运行');
+            if (got !== item.sha256) throw new Error('代码指纹不匹配（清单写的是 ' + item.sha256.slice(0, 8) + '…，实际 ' + got.slice(0, 8) + '…）');
+        } else if (item.source === 'community') {
+            throw new Error('社区插件必须在清单里提供 sha256');
+        }
+        return code;
+    }
+
+    function scheduleSandboxRetry() {
+        if (sandboxRetryTimer) clearTimeout(sandboxRetryTimer);
+        sandboxRetryTimer = setTimeout(() => {
+            sandboxRetryTimer = 0;
+            try { runPlugins(); } catch (e) { /* ignore */ }
+        }, sandboxTries * 1200);
+    }
+
+    async function runPlugins() {
+        if (state.safeMode) return;
+        const targets = Object.keys(state.installed).filter((id) => {
+            const rec = state.installed[id];
+            if (rec.revoked || isRevoked(id)) return false;   // 被下架的插件永不再启动
+            return rec.type === 'plugin' && rec.enabled !== false;
+        });
+        if (!targets.length) return;
+
+        await ensureSandbox();
+        if (!frameReady) {
+            // 冷启动时 iframe 偶尔慢一拍，以前直接放弃并打红字；现在重试 3 次（累计 1.2s / 2.4s / 3.6s）
+            if (sandboxTries < SANDBOX_MAX_TRIES) {
+                sandboxTries += 1;
+                console.log('[pickcat-workshop] 沙盒还没就绪，' + (sandboxTries * 1200) + 'ms 后重试（第 ' + sandboxTries + '/' + SANDBOX_MAX_TRIES + ' 次）');
+                scheduleSandboxRetry();
+            } else {
+                console.warn('[pickcat-workshop] 沙盒尝试 ' + SANDBOX_MAX_TRIES + ' 次仍未就绪，本次不启动插件（刷新页面即可重试）');
+                sandboxTries = 0;
+            }
+            return;
+        }
+        sandboxTries = 0;
+
+        for (const id of targets) {
+            const rec = state.installed[id];
+            const item = itemById(id);
+            if (!item) continue;
+            // 上次卡死过的插件不自动启动，等用户在卡片上点「重试」
+            if (rec.crashed) continue;
+            try {
+                const code = await loadPluginCode(item);
+
+                // 代码指纹变了 = 作者换了内容，必须让用户重新确认一次，
+                // 不能因为「已经装过了」就静默升级权限。
+                const hash = await sha256Hex(code);
+                if (hash && rec.codeHash && rec.codeHash !== hash) {
+                    rec.needsConfirm = true;
+                    rec.newHash = hash;
+                    await saveState();
+                    toast('「' + item.name + '」代码已更新，请到创意工坊重新确认');
+                    render();
+                    continue;
+                }
+                if (rec.needsConfirm) continue;      // 等用户确认
+                if (hash && !rec.codeHash) { rec.codeHash = hash; await saveState(); }
+
+                sendToSandbox({
+                    type: 'run',
+                    payload: {
+                        id: id,
+                        code: code,
+                        data: pluginData[id] || {},
+                        meta: {
+                            id: item.id,
+                            name: item.name,
+                            version: item.version,
+                            author: item.author,
+                            hosts: rec.hosts || [],
+                            granted: rec.permissions || []
+                        }
+                    }
+                });
+            } catch (e) {
+                console.warn('[pickcat-workshop] 启动 ' + id + ' 失败：' + (e && e.message || e));
+                toast('插件「' + item.name + '」启动失败');
+            }
+        }
+    }
+
+    /* ---------------- 事件绑定 ---------------- */
+
+    function bind() {
+        els.chips.addEventListener('click', (ev) => {
+            const chip = ev.target.closest ? ev.target.closest('.ws-chip') : null;
+            if (!chip) return;
+            filterCat = chip.dataset.filter;
+            render();
+        });
+
+        els.search.addEventListener('input', () => {
+            keyword = els.search.value.trim();
+            render();
+        });
+
+        els.safeMode.addEventListener('change', () => setSafeMode(els.safeMode.checked));
+
+        if (els.refresh) {
+            els.refresh.addEventListener('click', async () => {
+                els.refresh.disabled = true;
+                els.refresh.textContent = '同步中…';
+                // 手动同步 = 不听缓存，先把旧缓存删掉，免得又被它顶回来
+                try { await remove([CATALOG_CACHE_KEY]); } catch (e) { /* ignore */ }
+                const r = await refreshCommunity(null);
+                els.refresh.disabled = false;
+                els.refresh.textContent = '🌐 同步';
+                toast(r === 'ok'
+                    ? `社区清单已同步：${remoteMerged} 个条目` + (remoteUpdated ? `（清单 ${String(remoteUpdated).slice(0, 16).replace('T', ' ')}）` : '')
+                    : '社区清单同步失败，先用内置内容');
+            });
+        }
+
+        els.grid.addEventListener('click', (ev) => {
+            const btn = ev.target.closest ? ev.target.closest('button[data-act]') : null;
+            if (!btn) return;
+            const id = btn.dataset.id;
+            const act = btn.dataset.act;
+            const item = itemById(id);
+            if (act === 'install' && item) install(item);
+            else if (act === 'uninstall') uninstall(id);
+            else if (act === 'toggle') togglePlugin(id);
+            else if (act === 'reconfirm' && item) reconfirm(item);
+            else if (act === 'revive') revivePlugin(id);
+            else if (act === 'report' && item) reportItem(item);
+            else if (act === 'gear') {
+                const box = els.grid.querySelector(`[data-settings="${CSS.escape(id)}"]`);
+                if (box) box.classList.toggle('open');
+            }
+        });
+
+        els.grid.addEventListener('change', (ev) => {
+            const input = ev.target;
+            if (!input || !input.dataset || !input.dataset.field) return;
+            const card = input.closest('[data-card]');
+            if (!card) return;
+            const id = card.dataset.card;
+            if (!pluginData[id]) pluginData[id] = {};
+            if (!pluginData[id].settings) pluginData[id].settings = {};
+            // switch 存 boolean，number 存数字，其余存字符串
+            let val = input.value;
+            if (input.dataset.kind === 'bool' || input.type === 'checkbox') val = !!input.checked;
+            else if (input.type === 'number') val = input.value === '' ? '' : Number(input.value);
+            pluginData[id].settings[input.dataset.field] = val;
+            savePluginData(id).then(() => {
+                sendToSandbox({ type: 'storage-sync', payload: { id: id, data: pluginData[id] } });
+                toast('已保存设置');
+            });
+        });
+    }
+
+    /* ---------------- 对外接口 ---------------- */
+
+    // 老用户补登记：清单里新加了 claims（比如万圣夜惊魂）时，不用卸载重装也能生效。
+    // 只在「已安装版本」和「清单版本」不一致时补一次，这样用户手动点过「释放」不会被反复抢回去。
+    async function syncClaimsFromCatalog() {
+        let touched = false;
+        for (const id of Object.keys(state.installed)) {
+            const item = itemById(id);
+            const rec = state.installed[id];
+            if (!item || !rec || !item.claims || !item.claims.length) continue;
+            if (rec.claimVer === item.version) continue;
+            await pushClaims(item);
+            rec.claimVer = item.version;
+            touched = true;
+            console.info('[pickcat-workshop] 已补登记接管项：', id, item.claims.map((c) => c.key).join(', '));
+        }
+        if (touched) {
+            await saveState();
+            loadAllConfigs();
+            if (panelRefreshHook) { try { panelRefreshHook(); } catch (e) { /* ignore */ } }
+        }
+    }
+
+    async function mount(root) {
+        shadow = root;
+        els.grid = root.getElementById('wsGrid');
+        els.chips = root.getElementById('wsChips');
+        els.search = root.getElementById('wsSearch');
+        els.safeMode = root.getElementById('wsSafeMode');
+        els.status = root.getElementById('wsStatusText');
+        els.refresh = root.getElementById('wsRefresh');
+        if (!els.grid) return;
+
+        bind();
+
+        const res = await get([WS_STATE_KEY]);
+        state = res[WS_STATE_KEY] && typeof res[WS_STATE_KEY] === 'object'
+            ? Object.assign({ installed: {}, safeMode: false }, res[WS_STATE_KEY])
+            : { installed: {}, safeMode: false };
+        if (!state.installed) state.installed = {};
+
+        const dataKeys = Object.keys(state.installed).map((id) => WS_DATA_PREFIX + id);
+        const dataRes = dataKeys.length ? await get(dataKeys) : {};
+        dataKeys.forEach((k) => { pluginData[k.replace(WS_DATA_PREFIX, '')] = dataRes[k] || {}; });
+
+        await loadCatalog();
+        render();
+        await syncClaimsFromCatalog();
+
+        // 刷新页面后把皮肤重新贴回去（纯 CSS，不依赖插件沙盒）
+        if (state.skin && state.skin.id) {
+            const skinItem = itemById(state.skin.id);
+            if (skinItem && (skinItem.css || skinItem.cssFile)) {
+                await applySkin(skinItem);
+            } else if (state.skin.cls) {
+                document.documentElement.classList.add(state.skin.cls);
+            }
+        }
+
+        if (runningCount() > 0) runPlugins();
+    }
+
+    function onTabOpen() {
+        if (!els.grid) return;
+        render();
+        // 第一次进工坊就把话说清楚，别等用户装完才发现有风险
+        ensureConsent().then((agree) => {
+            if (!agree) {
+                toast('没同意也没关系，工坊随时可以再来喵～', 4000);
+            }
+        }).catch(() => {});
+    }
+
+    return { mount: mount, onTabOpen: onTabOpen, run: runPlugins, toast: toast };
+})();
+
+/* ==========================================================================
+   模块 7：版本升级提示（只弹一次）
+   说明：content script 拿不到 chrome.runtime.onInstalled，
+        所以自己存一个「上次运行的版本号」来判断是升级还是首次安装。
+   ========================================================================== */
+(function initVersionNotice() {
+    const VER_KEY = 'pickcat_app_version';
+    // 旧版本（没有版本号标记）留下的痕迹，用来区分「升级」和「全新安装」
+    const LEGACY_KEYS = ['pickcatBgUrl', 'pickcatMaskEnabled', 'pickcatCursor', 'pickcatCustomCursor'];
+
+    function cmpVer(a, b) {
+        const pa = String(a || '0').split('.');
+        const pb = String(b || '0').split('.');
+        const len = Math.max(pa.length, pb.length);
+        for (let i = 0; i < len; i++) {
+            const x = parseInt(pa[i], 10) || 0;
+            const y = parseInt(pb[i], 10) || 0;
+            if (x !== y) return x > y ? 1 : -1;
+        }
+        return 0;
+    }
+
+    function currentVersion() {
+        try {
+            if (chrome.runtime && chrome.runtime.getManifest) {
+                return chrome.runtime.getManifest().version;
+            }
+        } catch (e) { /* 扩展被重载后旧上下文会抛错，忽略 */ }
+        return '';
+    }
+
+    function show(text) {
+        try {
+            if (typeof Workshop !== 'undefined' && Workshop && Workshop.toast) {
+                Workshop.toast(text, 9000);
+            }
+        } catch (e) { /* 面板还没建好就静默跳过 */ }
+    }
+
+    setTimeout(function () {
+        const ver = currentVersion();
+        if (!ver) return;
+        try {
+            chrome.storage.local.get([VER_KEY].concat(LEGACY_KEYS), function (res) {
+                if (chrome.runtime.lastError) return;
+                res = res || {};
+                const prev = res[VER_KEY];
+                const hasLegacy = LEGACY_KEYS.some(function (k) {
+                    return res[k] !== undefined && res[k] !== '' && res[k] !== null;
+                });
+
+                if (prev && cmpVer(prev, ver) >= 0) return;   // 同版本或更旧，不打扰
+
+                if (prev || hasLegacy) {
+                    // 老用户升级：只说版本变化和新增了什么，不要吓唬人
+                    // （以前这里写「加喵后缀需要重填」，但旧版 Pickcat-Plus 的键和新版同名同义，
+                    //   背景/遮罩/指针全部自动继承；真正要重填的只有「独立的加喵插件」用户，
+                    //   而那种用户是全新安装、storage 是空的，根本走不到这个分支，所以文案放在 README 里就好）
+                    show('⚡ PICKCAT Plus Pro Max 已更新到 v' + ver + '：原来的设置都还在。新的「创意工坊」在侧栏第 4 个标签喵～');
+                } else {
+                    // 全新安装：欢迎一下
+                    const tip = document.getElementById('pickcat-dock')
+                        ? '🐾 欢迎使用 PICKCAT Plus Pro Max v' + ver + '，右侧 Dock 里能随时调设置喵～'
+                        : '🐾 欢迎使用 PICKCAT Plus Pro Max v' + ver + '，点右边的小球开始折腾喵～';
+                    show(tip);
+                }
+
+                try {
+                    chrome.storage.local.set({ [VER_KEY]: ver });
+                } catch (e) { /* 忽略 */ }
+            });
+        } catch (e) { /* 上下文失效，忽略 */ }
+    }, 3000);
+})();
+

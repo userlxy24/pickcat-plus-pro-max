@@ -1,0 +1,292 @@
+{
+  "manifest_version": 3,
+  "name": "PICKCAT Plus Pro Max — 富文本编辑器与 AI 助手",
+  "version": "1.0",
+  "description": "液态玻璃主题、创意工坊、悬浮设置面板，加上类 Word 富文本编辑器、AI 写作与排版、帖子总结与回帖助手、浮层预览等全套社区增强。",
+  "permissions": [
+    "storage",
+    "notifications",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://pickcat.dao3.fun/*",
+    "https://cdsq.dao3.fun/*",
+    "https://*/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "shared/desktop-bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "shared/page-transition.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "editor/content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "ai/content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "ai/reply.js"
+      ],
+      "css": [
+        "ai/reply.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "home/content.js"
+      ],
+      "css": [
+        "home/home.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "feed/content.js"
+      ],
+      "css": [
+        "feed/feed.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "widgets/content.js"
+      ],
+      "css": [
+        "widgets/widgets.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "search/content.js"
+      ],
+      "css": [
+        "search/search.css"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "level/content.js"
+      ],
+      "css": [
+        "level/level.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "luma/content.js"
+      ],
+      "css": [
+        "luma/luma.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "guide/guide.js"
+      ],
+      "css": [
+        "guide/guide.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "api/consent.js"
+      ],
+      "css": [
+        "api/consent.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "shared/swing-sound.js",
+        "api/badge-streak.js",
+        "api/badge.js",
+        "api/menu.js"
+      ],
+      "css": [
+        "api/badge.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ],
+      "js": [
+        "overlay/editor.js",
+        "overlay/content.js"
+      ],
+      "css": [
+        "overlay/overlay.css"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "PICKCAT Plus Pro Max",
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
+  },
+  "sandbox": {
+    "pages": [
+      "sandbox.html"
+    ]
+  },
+  "content_security_policy": {
+    "sandbox": "sandbox allow-scripts allow-forms allow-modals; script-src 'self' 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; child-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'self' blob:; img-src data: blob:; media-src 'none'; font-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "fonts/*.woff2",
+        "shared/font-host.html",
+        "shared/font-host.js",
+        "shared/guide-ai-test.html",
+        "shared/guide-ai-test.js",
+        "icons/logo.png",
+        "icons/logo-glyph.png",
+        "cursors/*",
+        "icons/kitten3.png",
+        "icons/kitten4.png",
+        "icons/boxplay.png",
+        "icons/dao3.png",
+        "sandbox.html",
+        "sandbox.js",
+        "workshop/*",
+        "workshop/packs/*"
+      ],
+      "matches": [
+        "https://pickcat.dao3.fun/*",
+        "https://cdsq.dao3.fun/*"
+      ]
+    }
+  ]
+}
