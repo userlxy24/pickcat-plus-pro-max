@@ -20,7 +20,7 @@
 自动根据屏幕分辨率自适应每行帖子数量，高分辨率大屏单屏可展示280+帖子。
 
 ## 📥 安装（Chromium内核：Chrome / Edge）
-1. 前往 [Releases](https://github.com/userlxy24/pickcat-plus-pro-max/releases) 下载 `pickcat‑plus‑pro‑max‑v0.1.12.zip`
+1. 前往 [Releases](https://github.com/userlxy24/pickcat-plus-pro-max/releases) 下载 `pickcat‑plus‑pro‑max‑v1.0.0.zip`
 2. 将压缩包完整解压到本地文件夹
 3. 浏览器扩展管理页面，开启**开发者模式**
 4. 选择「加载已解压的扩展程序」，选中解压后的文件夹即可
@@ -50,7 +50,7 @@
 禁止冒充全部源码为原创。
 
 ## 📝 更新日志
-### v0.1.12
+### v1.0.0
 - 合并 pickcat‑plus‑liquid‑glass + PickScribe
 - 新增全套快速填充快捷键
 - 新增可配置右侧Dock栏
