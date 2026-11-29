@@ -1,6 +1,6 @@
 # Pickcat plus pro MAX
 > 简称 **MAX**，Pickcat网页端一体化浏览器增强扩展，融合 pickcat‑plus‑liquid‑glass 与 PickScribe 两大插件，无需同时加载两个扩展。
-📝 项目介绍帖：[Pickcat论坛](https://pickcat.dao3.fun/forum/post/01a220e3-43fd-7d7c-8343-50fa65f690f8)
+📝 项目介绍帖：[Pickcat论坛](https://pickcat.dao3.fun/forum/post/01a2212c-7553-7af3-9c35-e23d91dde093)
 
 ## ✨ 新增特性
 ### ⌨️ 快速填充快捷键
